@@ -108,6 +108,7 @@ export default function CameraScrollHero({ onNavigate }) {
   const heroStaticTagRef = useRef(null);
   const heroStaticSerifRef = useRef(null);
   const heroTrackedRef = useRef(null);
+  const heroTrackedPortraitRef = useRef(null);
   const ctaOverlayRef = useRef(null);
   const scrollHintRef = useRef(null);
   const telemetryRef = useRef(null);
@@ -175,6 +176,7 @@ export default function CameraScrollHero({ onNavigate }) {
     let reelTexAllocated = false;
     let firstFrameReadyAt = 0;
     let lastReelUploadMs = 0;
+    let lastScrollActivityMs = 0;
     const frameSources = new Array(TOTAL_FRAMES).fill(null);
     const frameTextures = new Array(TOTAL_FRAMES).fill(null);
     const ready = new Array(TOTAL_FRAMES).fill(false);
@@ -283,9 +285,9 @@ export default function CameraScrollHero({ onNavigate }) {
       };
       img.onload = () => {
         if (typeof window.createImageBitmap === 'function') {
-          // Compact 896x504 on constrained mobile keeps ALL 102 sequential frames in <185MB GPU VRAM (zero skipped frames, zero black blinks)
+          // 832x468 keeps ALL 102 sequential frames crisp (>1.7x retina on phone) & ultra-light in GPU VRAM
           const opts = isConstrainedMobile
-            ? { resizeWidth: 896, resizeHeight: 504, resizeQuality: 'high' }
+            ? { resizeWidth: 832, resizeHeight: 468, resizeQuality: 'high' }
             : undefined;
           window
             .createImageBitmap(img, opts)
@@ -325,13 +327,13 @@ export default function CameraScrollHero({ onNavigate }) {
     let fineTimerId = 0;
     const loadFineBatch = (start = 0) => {
       if (cancelled || start >= fineOrder.length) return;
-      const end = Math.min(start + 12, fineOrder.length);
+      const end = Math.min(start + 16, fineOrder.length);
       for (let i = start; i < end; i++) loadSingleFrame(fineOrder[i]);
       if (end < fineOrder.length) {
-        fineTimerId = window.setTimeout(() => loadFineBatch(end), 28);
+        fineTimerId = window.setTimeout(() => loadFineBatch(end), 18);
       }
     };
-    fineTimerId = window.setTimeout(() => loadFineBatch(0), 60);
+    fineTimerId = window.setTimeout(() => loadFineBatch(0), 24);
 
     const identityMat3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     let lastTime = performance.now();
@@ -399,6 +401,7 @@ export default function CameraScrollHero({ onNavigate }) {
       const liveScrollP = clamp01((window.scrollY - state.sectionTop) / state.runwayPx);
       if (Math.abs(liveScrollP - state.targetProgress) > 0.0005) {
         state.targetProgress = liveScrollP;
+        lastScrollActivityMs = now;
       }
 
       const dt = Math.min(0.05, (now - lastTime) * 0.001);
@@ -409,21 +412,24 @@ export default function CameraScrollHero({ onNavigate }) {
       const aspect = cw / Math.max(1, ch);
       const isPortraitCam = aspect < 0.85;
 
-      // Smooth inertial damping (extra fluid weighted curve on mobile portrait touch)
-      const damp = 1 - Math.exp((isPortraitCam ? -11.5 : -14.5) * dt);
+      // Smooth inertial damping (responsive fluid touch glide on phone portrait)
+      const damp = 1 - Math.exp((isPortraitCam ? -12.5 : -14.5) * dt);
       state.smoothProgress += (state.targetProgress - state.smoothProgress) * damp;
-      const isScrollingNow = Math.abs(state.targetProgress - state.smoothProgress) >= 0.0015;
+      const isScrollingNow =
+        Math.abs(state.targetProgress - state.smoothProgress) >= 0.001 ||
+        now - lastScrollActivityMs < 110;
       const settled = Math.abs(state.targetProgress - state.smoothProgress) < 0.0002;
       if (settled) {
         state.smoothProgress = state.targetProgress;
       }
 
-      // Pre-upload queued decoded frames into their own GPU textures (2/frame when idle so scrolling is 0ms bind)
-      const uploadBudget = isScrollingNow ? 1 : 3;
-      let uploadedNow = 0;
-      while (uploadQueue.length > 0 && uploadedNow < uploadBudget) {
-        const qIdx = uploadQueue.shift();
-        if (uploadSingleGpuFrame(qIdx)) uploadedNow++;
+      // Pause background texImage2D uploads during active touch scrolling so 120Hz frame pacing stays completely unblocked
+      if (!isScrollingNow && uploadQueue.length > 0) {
+        let uploadedNow = 0;
+        while (uploadQueue.length > 0 && uploadedNow < 4) {
+          const qIdx = uploadQueue.shift();
+          if (uploadSingleGpuFrame(qIdx)) uploadedNow++;
+        }
       }
 
       if (state.inView || !settled || uploadQueue.length > 0) {
@@ -477,11 +483,12 @@ export default function CameraScrollHero({ onNavigate }) {
           reelTexAllocated = false;
           lastReelUploadMs = 0;
         }
-        // Throttle LCD 2D redraw + GPU upload to ~35fps cinema cadence when stable to reserve full 120Hz for camera scroll
+        // Wait until 0.22..0.25 to hand off from pixel-exact 3D tracked DOM lockups (both desktop & portrait)
         const hudAlpha = clamp01((p - 0.16) / 0.18) * (1 - clamp01((p - 0.72) / 0.16));
-        const canvasTitleAlpha = smoothstep(isPortraitCam ? 0.14 : 0.22, isPortraitCam ? 0.22 : 0.25, p);
+        const canvasTitleAlpha = smoothstep(0.22, 0.25, p);
         const needFastTitleSync = canvasTitleAlpha > 0.01 && canvasTitleAlpha < 0.99;
-        if (!reelTexAllocated || needFastTitleSync || now - lastReelUploadMs >= 28) {
+        const reelInterval = isScrollingNow && isPortraitCam ? 42 : 28;
+        if (!reelTexAllocated || needFastTitleSync || now - lastReelUploadMs >= reelInterval) {
           reel.setHudOpacity(hudAlpha);
           reel.setTitleOpacity(canvasTitleAlpha);
           reel.update(now);
@@ -550,60 +557,52 @@ export default function CameraScrollHero({ onNavigate }) {
       const vwCss = cw / dpr;
       const vhCss = ch / dpr;
       const isShortLandscape = vhCss < 500;
+      const lcdScreenW = (dw * lcdVirtW) / dpr;
       const lcdScreenH = (dh * lcdVirtH) / dpr;
       const lcdCenterX = (offX * cw + anchorVirtX0 * dw) / dpr;
       const lcdCenterY = (offY * ch + anchorVirtY0 * dh) / dpr;
       const isResting = p <= 0.003;
 
       if (heroStaticRef.current && heroStaticBtnRef.current) {
-        const showStatic = isResting || isPortraitCam;
-        const staticAlpha = isPortraitCam ? clamp01(1 - p / 0.16) : (isResting ? 1 : 0);
-        if (showStatic && staticAlpha > 0.01) {
+        if (isResting) {
           const layoutKey = `${Math.round(vwCss)}x${Math.round(vhCss)}:${isPortraitCam ? 1 : 0}`;
-          if (staticLayoutKey !== layoutKey && (isResting || !staticLayoutKey)) {
+          if (staticLayoutKey !== layoutKey) {
             staticLayoutKey = layoutKey;
-            const baseS = lcdScreenH / 750;
             const s = isPortraitCam
-              ? Math.min(Math.max(0.62, vwCss / 520), vhCss / 740, 1.08)
+              ? lcdScreenW / 1500
               : isShortLandscape
-                ? Math.min(baseS, Math.max(0.52, vhCss / 560))
-                : baseS;
-            const rawTopPx = lcdCenterY - 91.875 * s;
+                ? Math.min(lcdScreenH / 750, Math.max(0.52, vhCss / 560))
+                : lcdScreenH / 750;
+            const logoH = isPortraitCam ? Math.round(217.5 * s) : Math.round(108.75 * s);
+            const rawTopPx = isPortraitCam
+              ? lcdCenterY - lcdScreenH * 0.05 - 108.75 * s
+              : lcdCenterY - 91.875 * s;
             const topPx = Math.round(
-              isShortLandscape
-                ? Math.min(rawTopPx, vhCss * 0.21)
-                : isPortraitCam
-                  ? Math.max(vhCss * 0.24, Math.min(rawTopPx, vhCss * 0.30))
-                  : rawTopPx
+              isShortLandscape ? Math.min(rawTopPx, vhCss * 0.21) : rawTopPx
             );
             const leftOffset = Math.round(lcdCenterX - vwCss * 0.5);
             heroStaticBtnRef.current.style.marginTop = `${topPx}px`;
-            heroStaticBtnRef.current.style.marginLeft = isPortraitCam ? '0px' : `${leftOffset * 2}px`;
+            heroStaticBtnRef.current.style.marginLeft = `${leftOffset * 2}px`;
+            heroStaticBtnRef.current.style.transform = 'none';
             if (heroStaticImgRef.current) {
-              heroStaticImgRef.current.style.height = `${Math.round(108.75 * s)}px`;
+              heroStaticImgRef.current.style.height = `${logoH}px`;
             }
             if (heroStaticRuleRef.current) {
-              heroStaticRuleRef.current.style.marginTop = `${Math.round(31.875 * s)}px`;
-              heroStaticRuleRef.current.style.width = `${Math.round(100 * s)}px`;
+              heroStaticRuleRef.current.style.marginTop = `${Math.round((isPortraitCam ? 63.25 : 31.875) * s)}px`;
+              heroStaticRuleRef.current.style.width = `${Math.round((isPortraitCam ? 200 : 100) * s)}px`;
             }
             if (heroStaticTagRef.current) {
-              heroStaticTagRef.current.style.marginTop = `${Math.round(20 * s)}px`;
-              heroStaticTagRef.current.style.fontSize = isPortraitCam
-                ? `${Math.max(10.5, 11 * s).toFixed(2)}px`
-                : `${(11 * s).toFixed(2)}px`;
-              heroStaticTagRef.current.style.columnGap = `${(12 * s).toFixed(2)}px`;
+              heroStaticTagRef.current.style.marginTop = `${Math.round((isPortraitCam ? 41 : 20) * s)}px`;
+              heroStaticTagRef.current.style.fontSize = `${((isPortraitCam ? 22 : 11) * s).toFixed(2)}px`;
+              heroStaticTagRef.current.style.columnGap = `${((isPortraitCam ? 24 : 12) * s).toFixed(2)}px`;
+              heroStaticTagRef.current.style.rowGap = isPortraitCam ? `${(16 * s).toFixed(2)}px` : '6px';
             }
             if (heroStaticSerifRef.current) {
-              heroStaticSerifRef.current.style.fontSize = isPortraitCam
-                ? `${Math.max(15, 16 * s).toFixed(2)}px`
-                : `${(16 * s).toFixed(2)}px`;
+              heroStaticSerifRef.current.style.fontSize = `${((isPortraitCam ? 32 : 16) * s).toFixed(2)}px`;
             }
           }
           heroStaticRef.current.style.visibility = 'visible';
-          heroStaticRef.current.style.opacity = String(staticAlpha);
-          heroStaticBtnRef.current.style.transform = isPortraitCam
-            ? `scale(${lerp(1, 0.85, clamp01(p / 0.16))})`
-            : 'none';
+          heroStaticRef.current.style.opacity = '1';
         } else {
           heroStaticRef.current.style.visibility = 'hidden';
           heroStaticRef.current.style.opacity = '0';
@@ -634,6 +633,38 @@ export default function CameraScrollHero({ onNavigate }) {
             heroTrackedRef.current.style.transformOrigin = '50% 50%';
             heroTrackedRef.current.style.transform = `translate3d(-50%, -50%, 0) scale(${lockupScale})`;
           }
+        }
+      }
+
+      if (heroTrackedPortraitRef.current) {
+        const pTrackAlpha =
+          !isPortraitCam || isResting ? 0 : 1 - smoothstep(0.22, 0.25, p);
+        heroTrackedPortraitRef.current.style.opacity = String(pTrackAlpha);
+        heroTrackedPortraitRef.current.style.visibility =
+          pTrackAlpha > 0.02 ? 'visible' : 'hidden';
+
+        if (pTrackAlpha > 0.01) {
+          const activeCorners =
+            (hasFrame ? cornersCache[activeIdx] : cornersCache[0]) || FRAME0_CORNERS;
+          // Map 90-deg CCW portrait corners in [TL, TR, BR, BL] winding order
+          const rotCorners = [
+            activeCorners[1],
+            activeCorners[2],
+            activeCorners[3],
+            activeCorners[0],
+          ];
+          const dst = rotCorners.map(([ox, oy]) => ({
+            x: (offX * cw + oy * dw) / dpr,
+            y: (offY * ch + (1 - ox) * dh) / dpr,
+          }));
+          heroTrackedPortraitRef.current.style.left = '0px';
+          heroTrackedPortraitRef.current.style.top = '0px';
+          heroTrackedPortraitRef.current.style.transformOrigin = '0 0';
+          heroTrackedPortraitRef.current.style.transform = computeMatrix3d(
+            1400,
+            1960,
+            dst
+          );
         }
       }
 
@@ -740,7 +771,8 @@ export default function CameraScrollHero({ onNavigate }) {
               className="flex flex-wrap sm:flex-nowrap sm:whitespace-nowrap items-center justify-center gap-y-1.5 font-medium uppercase tracking-[0.26em] text-[#F4F1EA]/95 transition-colors duration-300 group-hover:text-white"
             >
               <span>Commercial Photography</span>
-              <span className="text-[#C89B54] text-[0.85em]" aria-hidden="true">✦</span>
+              <span className="hidden sm:inline text-[#C89B54] text-[0.85em]" aria-hidden="true">✦</span>
+              <span className="basis-full sm:hidden h-0" aria-hidden="true" />
               <span
                 ref={heroStaticSerifRef}
                 style={{
@@ -803,6 +835,55 @@ export default function CameraScrollHero({ onNavigate }) {
               <span className="text-[#C89B54] text-[18px]" aria-hidden="true">✦</span>
               <span className="-mr-[0.26em]">Visual Storytelling</span>
             </div>
+          </div>
+        </div>
+
+        {/* 2x Supersampled 3D-Tracked DOM Lockup — Portrait Mobile (1400x1960 box locked to rotated LCD corners) */}
+        <div
+          ref={heroTrackedPortraitRef}
+          style={{
+            left: '0px',
+            top: '0px',
+            width: '1400px',
+            height: '1960px',
+            opacity: 0,
+            visibility: 'hidden',
+            transformOrigin: '0 0',
+          }}
+          className="pointer-events-none absolute z-20 will-change-transform"
+        >
+          <img
+            src={studioConfig.logoWhiteSrc}
+            alt=""
+            draggable={false}
+            style={{ top: '780.5px', height: '203px' }}
+            className="absolute left-1/2 -translate-x-1/2 w-auto object-contain select-none"
+          />
+
+          <span
+            style={{ top: '1042.5px', width: '186.67px' }}
+            className="absolute left-1/2 -translate-x-1/2 h-[2px] bg-gradient-to-r from-transparent via-[#C89B54]/85 to-transparent"
+          />
+
+          <div
+            style={{ top: '1091px', fontSize: '20.53px' }}
+            className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap font-medium uppercase tracking-[0.26em] text-[#F4F1EA]/90 -mr-[0.26em]"
+          >
+            Commercial Photography
+          </div>
+
+          <div
+            style={{ top: '1132.1px', fontSize: '20.53px', columnGap: '22.4px' }}
+            className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap flex items-center justify-center font-medium uppercase tracking-[0.26em] text-[#F4F1EA]/90"
+          >
+            <span
+              className="normal-case italic text-[29.87px] tracking-[0.05em] -mr-[0.05em] text-[#F4F1EA]"
+              style={{ fontFamily: "'Instrument Serif', Georgia, serif" }}
+            >
+              Cinema Direction
+            </span>
+            <span className="text-[#C89B54] text-[16.8px]" aria-hidden="true">✦</span>
+            <span className="-mr-[0.26em]">Visual Storytelling</span>
           </div>
         </div>
 

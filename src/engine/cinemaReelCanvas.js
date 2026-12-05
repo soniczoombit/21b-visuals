@@ -312,14 +312,12 @@ export class CinemaReelEngine {
     ctx.globalAlpha = alpha;
 
     const centerX = w * 0.5;
-    // Scale normalized uniformly to fit both 1400x1000 landscape and 1000x1400 portrait LCD cleanly
-    const scale = Math.min(w / 2100, h / 1500);
+    // Portrait draws cleaner 2-line lockup inside 700x980 matching DOM; landscape keeps exact 2100x1500 proportions
+    const scale = this.isPortrait ? w / 1500 : Math.min(w / 2100, h / 1500);
+    const logoCenterY = h * 0.45;
 
-    // 1. Main Brand Logo centered at 45% height
+    // 1. Main Brand Logo centered at 45% height (zero CPU shadowBlur for 120Hz mobile smoothness)
     ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.58)';
-    ctx.shadowBlur = 28 * scale;
-    ctx.shadowOffsetY = 6 * scale;
     if (this.logoLoaded && this.logoImg.naturalWidth > 0) {
       const targetH = 217.5 * scale;
       const ratio = this.logoImg.naturalWidth / this.logoImg.naturalHeight;
@@ -327,7 +325,7 @@ export class CinemaReelEngine {
       ctx.drawImage(
         this.logoImg,
         centerX - targetW / 2,
-        h * 0.45 - targetH / 2,
+        logoCenterY - targetH / 2,
         targetW,
         targetH
       );
@@ -336,13 +334,13 @@ export class CinemaReelEngine {
       ctx.fillStyle = '#f8f6f0';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(studioConfig.displayTitle, centerX, h * 0.45);
+      ctx.fillText(studioConfig.displayTitle, centerX, logoCenterY);
     }
     ctx.restore();
 
     // 2. Delicate warm-gold editorial hairline rule
     const ruleHalf = 100 * scale;
-    const ruleY = h * 0.45 + 172 * scale;
+    const ruleY = logoCenterY + 172 * scale;
     const grad = ctx.createLinearGradient(centerX - ruleHalf, ruleY, centerX + ruleHalf, ruleY);
     grad.addColorStop(0, 'rgba(200, 155, 84, 0)');
     grad.addColorStop(0.5, 'rgba(200, 155, 84, 0.78)');
@@ -350,12 +348,10 @@ export class CinemaReelEngine {
     ctx.fillStyle = grad;
     ctx.fillRect(centerX - ruleHalf, ruleY, ruleHalf * 2, Math.max(1, 2 * scale));
 
-    // 3. Matching editorial discipline strip (uses native letterSpacing to match CSS)
+    // 3. Matching editorial discipline strip (crisp GPU text, zero expensive Gaussian shadowBlur)
     ctx.save();
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.68)';
-    ctx.shadowBlur = 12 * scale;
 
     const sansPx = 22 * scale;
     const serifPx = 32 * scale;
@@ -398,32 +394,54 @@ export class CinemaReelEngine {
     if (hasNativeSpacing) ctx.letterSpacing = '0px';
     const wStar = ctx.measureText(star).width;
 
-    const totalW = w1 + w2 + w3 + wStar * 2 + gap * 4;
-    let curX = centerX - totalW / 2;
-    const y = h * 0.605;
+    if (this.isPortrait) {
+      const y1 = logoCenterY + 224 * scale;
+      const y2 = logoCenterY + 268 * scale;
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.90)';
+      drawSeg(s1, sansFont, sansTrackPx, centerX - w1 / 2, y1);
 
-    ctx.fillStyle = 'rgba(244, 241, 234, 0.90)';
-    drawSeg(s1, sansFont, sansTrackPx, curX, y);
-    curX += w1 + gap;
+      const line2W = w2 + wStar + w3 + gap * 2;
+      let curX2 = centerX - line2W / 2;
+      ctx.fillStyle = '#F4F1EA';
+      drawSeg(s2, serifFont, serifTrackPx, curX2, y2);
+      curX2 += w2 + gap;
 
-    ctx.font = starFont;
-    if (hasNativeSpacing) ctx.letterSpacing = '0px';
-    ctx.fillStyle = '#C89B54';
-    ctx.fillText(star, curX, y);
-    curX += wStar + gap;
+      ctx.font = starFont;
+      if (hasNativeSpacing) ctx.letterSpacing = '0px';
+      ctx.fillStyle = '#C89B54';
+      ctx.fillText(star, curX2, y2);
+      curX2 += wStar + gap;
 
-    ctx.fillStyle = '#F4F1EA';
-    drawSeg(s2, serifFont, serifTrackPx, curX, y);
-    curX += w2 + gap;
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.90)';
+      drawSeg(s3, sansFont, sansTrackPx, curX2, y2);
+    } else {
+      const totalW = w1 + w2 + w3 + wStar * 2 + gap * 4;
+      let curX = centerX - totalW / 2;
+      const y = logoCenterY + 232 * scale;
 
-    ctx.font = starFont;
-    if (hasNativeSpacing) ctx.letterSpacing = '0px';
-    ctx.fillStyle = '#C89B54';
-    ctx.fillText(star, curX, y);
-    curX += wStar + gap;
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.90)';
+      drawSeg(s1, sansFont, sansTrackPx, curX, y);
+      curX += w1 + gap;
 
-    ctx.fillStyle = 'rgba(244, 241, 234, 0.90)';
-    drawSeg(s3, sansFont, sansTrackPx, curX, y);
+      ctx.font = starFont;
+      if (hasNativeSpacing) ctx.letterSpacing = '0px';
+      ctx.fillStyle = '#C89B54';
+      ctx.fillText(star, curX, y);
+      curX += wStar + gap;
+
+      ctx.fillStyle = '#F4F1EA';
+      drawSeg(s2, serifFont, serifTrackPx, curX, y);
+      curX += w2 + gap;
+
+      ctx.font = starFont;
+      if (hasNativeSpacing) ctx.letterSpacing = '0px';
+      ctx.fillStyle = '#C89B54';
+      ctx.fillText(star, curX, y);
+      curX += wStar + gap;
+
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.90)';
+      drawSeg(s3, sansFont, sansTrackPx, curX, y);
+    }
 
     if (hasNativeSpacing) ctx.letterSpacing = '0px';
     ctx.restore();
