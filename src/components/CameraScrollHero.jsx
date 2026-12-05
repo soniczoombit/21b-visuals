@@ -62,17 +62,18 @@ vec4 sampleCameraFrame(vec2 uv) {
   if (uAtlasSlot < -0.5) {
     return texture2D(uFrameTex, uv);
   }
-  vec2 inset = uTileTexelInv * 0.65;
+  vec2 inset = uTileTexelInv * 1.75;
   vec2 localUv = clamp(uv, inset, vec2(1.0) - inset);
-  if (uAtlasSlot < 35.5) {
-    float col = mod(uAtlasSlot, 6.0);
-    float row = floor(uAtlasSlot / 6.0);
+  float slot = floor(uAtlasSlot + 0.5);
+  if (slot < 35.5) {
+    float row = floor((slot + 0.1) / 6.0);
+    float col = slot - row * 6.0;
     vec2 aUv = vec2((col + localUv.x) / 6.0, (row + localUv.y) / 6.0);
     return texture2D(uAtlas0, aUv);
   }
-  float idx = uAtlasSlot - 36.0;
-  float col = mod(idx, 6.0);
-  float row = floor(idx / 6.0);
+  float idx = slot - 36.0;
+  float row = floor((idx + 0.1) / 6.0);
+  float col = idx - row * 6.0;
   vec2 aUv = vec2((col + localUv.x) / 6.0, (row + localUv.y) / 6.0);
   return texture2D(uAtlas1, aUv);
 }
@@ -525,7 +526,7 @@ export default function CameraScrollHero({ onNavigate }) {
         }
 
         if (targetPose !== null && Math.abs(targetPose - curP) >= 0.014) {
-          glideToScrollY(state.sectionTop + targetPose * state.runwayPx, isConstrainedMobile ? 540 : 620);
+          glideToScrollY(state.sectionTop + targetPose * state.runwayPx, isConstrainedMobile ? 420 : 760);
           gestureStartP = targetPose;
         }
       }, delayMs);
@@ -549,7 +550,7 @@ export default function CameraScrollHero({ onNavigate }) {
       }
       touchActive = false;
       lastTouchEndMs = performance.now();
-      schedulePoseSettle(150);
+      schedulePoseSettle(95);
     };
 
     const onWheelHero = () => {
@@ -610,8 +611,8 @@ export default function CameraScrollHero({ onNavigate }) {
 
     const onScrollWake = () => {
       ensureLoop();
-      if (!isAutoGliding && !touchActive && performance.now() - lastTouchEndMs < 1200) {
-        schedulePoseSettle(140);
+      if (!isAutoGliding && !touchActive && performance.now() - lastTouchEndMs < 1400) {
+        schedulePoseSettle(105);
       }
     };
     const handleResize = () => {
@@ -630,6 +631,7 @@ export default function CameraScrollHero({ onNavigate }) {
     window.addEventListener('scroll', onScrollWake, { passive: true });
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchEnd, { passive: true });
     window.addEventListener('wheel', onWheelHero, { passive: true });
     window.addEventListener('resize', resizeCanvas);
     window.addEventListener('orientationchange', handleResize);
@@ -668,8 +670,8 @@ export default function CameraScrollHero({ onNavigate }) {
       const aspect = cw / Math.max(1, ch);
       const isPortraitCam = aspect < 0.85;
 
-      // Smooth inertial damping synced closely with choreographed scroll poses
-      const damp = 1 - Math.exp((isPortraitCam ? -14.0 : -15.5) * dt);
+      // Instant responsive touch tracking on phone (-22/s); calm silky pull-back on PC (-13.5/s)
+      const damp = 1 - Math.exp((isPortraitCam ? -22.0 : -13.5) * dt);
       state.smoothProgress += (state.targetProgress - state.smoothProgress) * damp;
       const isScrollingNow =
         Math.abs(state.targetProgress - state.smoothProgress) >= 0.001 ||
@@ -766,11 +768,11 @@ export default function CameraScrollHero({ onNavigate }) {
         ch / (lcdVirtH * ihVirt * 0.94)
       );
 
-      // Controlled end zoom: PC landscape unchanged; portrait phone fills tall screen vertically with body/dial at top
+      // Controlled end zoom: PC slightly larger so zoom-out feels calmer & smoother; portrait fills screen vertically
       const closeEase = easeInOutCubic(clamp01((p - 0.66) / 0.34));
       const endScale = isPortraitCam
         ? Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.90, 0.82, closeEase)
-        : Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.60, 0.54, closeEase);
+        : Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.67, 0.61, closeEase);
       const flipCenterShiftX = isPortraitCam ? 0 : closeEase * -0.04;
       const flipCenterShiftY = isPortraitCam ? closeEase * 0.035 : 0;
       const coverScale = Math.max(cw / iwVirt, ch / ihVirt);
@@ -954,6 +956,7 @@ export default function CameraScrollHero({ onNavigate }) {
       window.removeEventListener('scroll', onScrollWake);
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('touchcancel', onTouchEnd);
       window.removeEventListener('wheel', onWheelHero);
       window.removeEventListener('resize', resizeCanvas);
       window.removeEventListener('orientationchange', handleResize);
@@ -983,7 +986,7 @@ export default function CameraScrollHero({ onNavigate }) {
     <section
       id="opening"
       ref={sectionRef}
-      className="relative h-[215svh] sm:h-[195vh] bg-[#010101]"
+      className="relative h-[175svh] sm:h-[205vh] bg-[#010101]"
     >
       {/* Sticky Pure-Black Zero-Lag WebGL Projective Stage */}
       <div
