@@ -16,7 +16,7 @@ function getStageProjection(aspect, vhCss = 900) {
   const tanFov = tanFovDesktop + (tanFovPortrait - tanFovDesktop) * portraitBlend;
   // Preserve natural 1.43:1 wide box proportion on phones (zero vertical stretching) while compacting short landscape
   const halfBandH = (0.365 - 0.008 * portraitBlend) * (1 - 0.28 * shortBlend);
-  const nyShift = (0.075 - 0.015 * portraitBlend) - 0.08 * shortBlend;
+  const nyShift = (0.075 - 0.042 * portraitBlend) - 0.08 * shortBlend;
   return { tanFov, halfBandH, nyShift };
 }
 
@@ -729,20 +729,20 @@ export default function CategoryCylinderStage({ onNavigate }) {
         </div>
 
         {/* Fixed-Height Centered Active Discipline Lockup with Buzymedia Masked Pop-Up Animation */}
-        <div className="pointer-events-auto max-w-2xl w-full mx-auto text-center flex flex-col items-center justify-end shrink-0 min-h-[126px] sm:min-h-[148px] [@media(max-height:520px)]:min-h-0">
+        <div className="pointer-events-auto max-w-2xl w-full mx-auto text-center flex flex-col items-center justify-end shrink-0 min-h-[140px] sm:min-h-[148px] [@media(max-height:520px)]:min-h-0">
           <div key={activeTheme.id} className="w-full flex flex-col items-center">
             <div className="overflow-hidden">
               <span
-                className="block text-[9px] sm:text-[10px] font-mono font-semibold uppercase tracking-[0.24em] sm:tracking-[0.26em] animate-mask-pop"
+                className="block text-[10px] font-mono font-semibold uppercase tracking-[0.2em] sm:tracking-[0.26em] animate-mask-pop"
                 style={{ color: activeTheme.accent }}
               >
                 {activeTheme.subtitle}
               </span>
             </div>
 
-            <div className="overflow-hidden mt-1 sm:mt-1.5 max-w-full">
+            <div className="overflow-hidden mt-1.5 max-w-full px-2">
               <h2
-                className="text-[clamp(1.1rem,5vw,2.15rem)] font-extrabold uppercase tracking-tight leading-none whitespace-nowrap animate-mask-pop"
+                className="text-[clamp(1.06rem,4.55vw,2.15rem)] font-extrabold uppercase tracking-[-0.02em] sm:tracking-tight leading-none whitespace-nowrap animate-mask-pop"
                 style={{
                   fontFamily: "'Syne', sans-serif",
                   animationDelay: '45ms',
@@ -752,9 +752,9 @@ export default function CategoryCylinderStage({ onNavigate }) {
               </h2>
             </div>
 
-            <div className="overflow-hidden mt-1.5 sm:mt-2 [@media(max-height:520px)]:hidden">
+            <div className="overflow-hidden mt-2 [@media(max-height:520px)]:hidden">
               <p
-                className="text-[11px] sm:text-xs opacity-75 max-w-lg mx-auto leading-relaxed line-clamp-2 min-h-[2.4em] animate-mask-pop px-2"
+                className="text-xs opacity-75 max-w-md sm:max-w-lg mx-auto leading-relaxed line-clamp-2 min-h-[2.4em] animate-mask-pop px-3 sm:px-2"
                 style={{ animationDelay: '90ms' }}
               >
                 {activeTheme.blurb}
@@ -762,7 +762,7 @@ export default function CategoryCylinderStage({ onNavigate }) {
             </div>
           </div>
 
-          <div className="mt-2.5 sm:mt-3 [@media(max-height:520px)]:mt-1.5 flex flex-col items-center gap-1.5 sm:gap-2">
+          <div className="mt-3.5 sm:mt-3 [@media(max-height:520px)]:mt-1.5 flex flex-col items-center gap-2">
             <div className="flex items-center gap-2.5">
               <button
                 type="button"

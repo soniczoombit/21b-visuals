@@ -64,14 +64,18 @@ export class CinemaReelEngine {
     this.onSlideChange = null;
   }
 
-  setOrientation(portrait) {
+  setOrientation(portrait, compact = false) {
     const nextPortrait = !!portrait;
-    if (nextPortrait === this.isPortrait) return false;
+    const nextW = nextPortrait ? (compact ? 700 : 1000) : compact ? 1120 : 1400;
+    const nextH = nextPortrait ? (compact ? 980 : 1400) : compact ? 800 : 1000;
+    if (nextPortrait === this.isPortrait && this.width === nextW && this.height === nextH) {
+      return false;
+    }
     this.isPortrait = nextPortrait;
-    this.width = nextPortrait ? 1000 : 1400;
-    this.height = nextPortrait ? 1400 : 1000;
-    this.canvas.width = this.width;
-    this.canvas.height = this.height;
+    this.width = nextW;
+    this.height = nextH;
+    this.canvas.width = nextW;
+    this.canvas.height = nextH;
     this.cachedScrim = null;
     return true;
   }
@@ -430,10 +434,11 @@ export class CinemaReelEngine {
     ctx.save();
     ctx.globalAlpha = alpha;
 
-    const pad = Math.round(36 * (Math.min(w, h) / 1000));
-    const bracket = Math.round(30 * (Math.min(w, h) / 1000));
+    const hudScale = Math.min(w, h) / 1000;
+    const pad = Math.round(38 * hudScale);
+    const bracket = Math.round(32 * hudScale);
     ctx.strokeStyle = 'rgba(246, 244, 238, 0.78)';
-    ctx.lineWidth = 2.2;
+    ctx.lineWidth = Math.max(1.5, 2.2 * hudScale);
 
     const corners = [
       [pad, pad, 1, 1],
@@ -450,10 +455,12 @@ export class CinemaReelEngine {
     }
 
     // REC dot & live timecode
+    const dotOffX = Math.round(28 * hudScale);
+    const dotOffY = Math.round(32 * hudScale);
     const blink = Math.sin(t * 4) > -0.2;
     ctx.fillStyle = blink ? '#e85d38' : 'rgba(232,93,56,0.3)';
     ctx.beginPath();
-    ctx.arc(pad + 28, pad + 32, 8, 0, Math.PI * 2);
+    ctx.arc(pad + dotOffX, pad + dotOffY, Math.max(4, 7 * hudScale), 0, Math.PI * 2);
     ctx.fill();
 
     const secs = Math.floor(t) % 60;
@@ -464,20 +471,21 @@ export class CinemaReelEngine {
       '0'
     )}:${String(frames).padStart(2, '0')}`;
 
-    ctx.font = '700 20px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const hudPx = Math.max(11, Math.round(20 * hudScale));
+    ctx.font = `700 ${hudPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctx.fillStyle = '#f6f4ee';
     ctx.textAlign = 'left';
-    ctx.fillText(tc, pad + 48, pad + 39);
+    ctx.fillText(tc, pad + Math.round(48 * hudScale), pad + Math.round(39 * hudScale));
 
     ctx.textAlign = 'right';
     ctx.fillStyle = '#c89b54';
-    ctx.fillText(clipName.toUpperCase(), w - pad - 20, pad + 39);
+    ctx.fillText(clipName.toUpperCase(), w - pad - Math.round(20 * hudScale), pad + Math.round(39 * hudScale));
 
     ctx.fillStyle = 'rgba(246, 244, 238, 0.85)';
-    ctx.fillText('4K 60P   1/125   f/1.4   ISO 400', w - pad - 20, h - pad - 24);
+    ctx.fillText('4K 60P   1/125   f/1.4   ISO 400', w - pad - Math.round(20 * hudScale), h - pad - Math.round(24 * hudScale));
 
     ctx.textAlign = 'left';
-    ctx.fillText('XXIB VISUALS · S-LOG3', pad + 20, h - pad - 24);
+    ctx.fillText('XXIB VISUALS · S-LOG3', pad + Math.round(20 * hudScale), h - pad - Math.round(24 * hudScale));
 
     ctx.restore();
   }

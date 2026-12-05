@@ -172,11 +172,13 @@ export default function CameraScrollHero({ onNavigate }) {
     const reel = new CinemaReelEngine(1400, 1000);
 
     let cancelled = false;
-    let frameTexAllocated = false;
     let reelTexAllocated = false;
     let firstFrameReadyAt = 0;
-    const frames = new Array(TOTAL_FRAMES).fill(null);
+    let lastReelUploadMs = 0;
+    const frameSources = new Array(TOTAL_FRAMES).fill(null);
+    const frameTextures = new Array(TOTAL_FRAMES).fill(null);
     const ready = new Array(TOTAL_FRAMES).fill(false);
+    const uploadQueue = [];
     let hInvCache = new Array(TOTAL_FRAMES).fill(null);
     let cornersCache = new Array(TOTAL_FRAMES).fill(null);
     // Synchronously seeded from FRAME0_CORNERS so mount layout has zero corners.json jump
@@ -207,7 +209,8 @@ export default function CameraScrollHero({ onNavigate }) {
     const state = {
       targetProgress: 0,
       smoothProgress: 0,
-      uploadedFrameIdx: -1,
+      runwayPx: 800,
+      sectionTop: 0,
       cw: 1280,
       ch: 800,
       dpr: 1,
@@ -226,6 +229,8 @@ export default function CameraScrollHero({ onNavigate }) {
       state.cw = cw;
       state.ch = ch;
       state.dpr = dpr;
+      state.sectionTop = section.offsetTop || 0;
+      state.runwayPx = Math.max(1, (section.clientHeight || vh * 2) - (stage.clientHeight || vh));
       staticLayoutKey = '';
       gl.viewport(0, 0, cw, ch);
     };
@@ -236,6 +241,28 @@ export default function CameraScrollHero({ onNavigate }) {
       (typeof window.matchMedia === 'function' &&
         window.matchMedia('(pointer: coarse)').matches);
 
+    const uploadSingleGpuFrame = (idx) => {
+      if (frameTextures[idx]) return true;
+      const src = frameSources[idx];
+      if (!src) return false;
+      const valid =
+        typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement
+          ? src.complete && src.naturalWidth > 0
+          : src.width > 0;
+      if (!valid) return false;
+
+      const tex = createTex();
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      frameTextures[idx] = tex;
+      if (typeof src.close === 'function') {
+        src.close();
+      }
+      frameSources[idx] = null;
+      return true;
+    };
+
     const loadSingleFrame = (i) => {
       const img = new Image();
       img.decoding = i === 0 ? 'sync' : 'async';
@@ -245,17 +272,20 @@ export default function CameraScrollHero({ onNavigate }) {
           if (texSource && typeof texSource.close === 'function') texSource.close();
           return;
         }
-        frames[i] = texSource;
+        frameSources[i] = texSource;
         ready[i] = true;
-        if (!firstFrameReadyAt) firstFrameReadyAt = performance.now();
+        uploadQueue.push(i);
+        if (!firstFrameReadyAt) {
+          firstFrameReadyAt = performance.now();
+          uploadSingleGpuFrame(i);
+        }
         ensureLoop();
       };
       img.onload = () => {
-        // Pin decoded bitmap in GPU-friendly memory on browsers supporting createImageBitmap
-        // (eliminates iOS Safari HTMLImageElement purge -> black frame blink mid-scroll)
         if (typeof window.createImageBitmap === 'function') {
+          // Compact 896x504 on constrained mobile keeps ALL 102 sequential frames in <185MB GPU VRAM (zero skipped frames, zero black blinks)
           const opts = isConstrainedMobile
-            ? { resizeWidth: 1280, resizeHeight: 720, resizeQuality: 'high' }
+            ? { resizeWidth: 896, resizeHeight: 504, resizeQuality: 'high' }
             : undefined;
           window
             .createImageBitmap(img, opts)
@@ -276,13 +306,12 @@ export default function CameraScrollHero({ onNavigate }) {
       };
     };
 
-    // Prioritize frame 0 + coarse keyframes immediately; mobile keeps 52 pinned frames (2x faster, zero iOS OOM)
+    // Prioritize frame 0 + coarse keyframes immediately, then stream all remaining sequential frames rapidly
     loadSingleFrame(0);
     const coarseOrder = [];
     const fineOrder = [];
     const seen = new Set([0]);
     for (let step = 8; step >= 1; step = Math.floor(step / 2)) {
-      if (isConstrainedMobile && step === 1) break;
       for (let i = step; i < TOTAL_FRAMES; i += step) {
         if (!seen.has(i)) {
           seen.add(i);
@@ -292,36 +321,30 @@ export default function CameraScrollHero({ onNavigate }) {
       }
       if (step === 1) break;
     }
-    if (isConstrainedMobile && !seen.has(TOTAL_FRAMES - 1)) {
-      seen.add(TOTAL_FRAMES - 1);
-      coarseOrder.push(TOTAL_FRAMES - 1);
-    }
     coarseOrder.forEach(loadSingleFrame);
     let fineTimerId = 0;
     const loadFineBatch = (start = 0) => {
       if (cancelled || start >= fineOrder.length) return;
-      const end = Math.min(start + 10, fineOrder.length);
+      const end = Math.min(start + 12, fineOrder.length);
       for (let i = start; i < end; i++) loadSingleFrame(fineOrder[i]);
       if (end < fineOrder.length) {
-        fineTimerId = window.setTimeout(() => loadFineBatch(end), 40);
+        fineTimerId = window.setTimeout(() => loadFineBatch(end), 28);
       }
     };
-    if (fineOrder.length > 0) {
-      fineTimerId = window.setTimeout(() => loadFineBatch(0), 120);
-    }
+    fineTimerId = window.setTimeout(() => loadFineBatch(0), 60);
 
     const identityMat3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     let lastTime = performance.now();
     let rafId = 0;
 
     function ensureLoop() {
-      if (!cancelled && !rafId && (state.inView || Math.abs(state.targetProgress - state.smoothProgress) > 0.00025)) {
+      if (!cancelled && !rafId && (state.inView || uploadQueue.length > 0 || Math.abs(state.targetProgress - state.smoothProgress) > 0.0002)) {
         lastTime = performance.now();
         rafId = requestAnimationFrame(tick);
       }
     }
 
-    // 3. Fast, effortless scroll-only GSAP ScrollTrigger across runway
+    // Read scrollY synchronously in rAF for zero-lag 120Hz ProMotion sync; ScrollTrigger keeps resize/Lenis refreshed
     const gsapCtx = gsap.context(() => {
       ScrollTrigger.create({
         trigger: section,
@@ -335,6 +358,7 @@ export default function CameraScrollHero({ onNavigate }) {
       });
     }, section);
 
+    const onScrollWake = () => ensureLoop();
     const handleResize = () => {
       resizeCanvas();
       ScrollTrigger.refresh();
@@ -348,6 +372,7 @@ export default function CameraScrollHero({ onNavigate }) {
           })
         : null;
     if (ro) ro.observe(stage);
+    window.addEventListener('scroll', onScrollWake, { passive: true });
     window.addEventListener('resize', resizeCanvas);
     window.addEventListener('orientationchange', handleResize);
 
@@ -370,17 +395,38 @@ export default function CameraScrollHero({ onNavigate }) {
       rafId = 0;
       if (cancelled) return;
 
+      // Sync target progress directly with scrollY inside rAF for silky 120Hz mobile touch responsiveness
+      const liveScrollP = clamp01((window.scrollY - state.sectionTop) / state.runwayPx);
+      if (Math.abs(liveScrollP - state.targetProgress) > 0.0005) {
+        state.targetProgress = liveScrollP;
+      }
+
       const dt = Math.min(0.05, (now - lastTime) * 0.001);
       lastTime = now;
 
-      const damp = 1 - Math.exp(-15 * dt);
+      const cw = state.cw;
+      const ch = state.ch;
+      const aspect = cw / Math.max(1, ch);
+      const isPortraitCam = aspect < 0.85;
+
+      // Smooth inertial damping (extra fluid weighted curve on mobile portrait touch)
+      const damp = 1 - Math.exp((isPortraitCam ? -11.5 : -14.5) * dt);
       state.smoothProgress += (state.targetProgress - state.smoothProgress) * damp;
-      const settled = Math.abs(state.targetProgress - state.smoothProgress) < 0.00025;
+      const isScrollingNow = Math.abs(state.targetProgress - state.smoothProgress) >= 0.0015;
+      const settled = Math.abs(state.targetProgress - state.smoothProgress) < 0.0002;
       if (settled) {
         state.smoothProgress = state.targetProgress;
       }
 
-      if (state.inView || !settled) {
+      // Pre-upload queued decoded frames into their own GPU textures (2/frame when idle so scrolling is 0ms bind)
+      const uploadBudget = isScrollingNow ? 1 : 3;
+      let uploadedNow = 0;
+      while (uploadQueue.length > 0 && uploadedNow < uploadBudget) {
+        const qIdx = uploadQueue.shift();
+        if (uploadSingleGpuFrame(qIdx)) uploadedNow++;
+      }
+
+      if (state.inView || !settled || uploadQueue.length > 0) {
         rafId = requestAnimationFrame(tick);
       }
 
@@ -409,52 +455,45 @@ export default function CameraScrollHero({ onNavigate }) {
         }
       }
 
-      const hasFrame = activeIdx !== -1 && !!frames[activeIdx];
-      if (hasFrame && activeIdx !== state.uploadedFrameIdx) {
-        const texSource = frames[activeIdx];
-        const validBitmap =
-          typeof HTMLImageElement !== 'undefined' && texSource instanceof HTMLImageElement
-            ? texSource.complete && texSource.naturalWidth > 0
-            : texSource && texSource.width > 0;
-        if (validBitmap) {
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, frameTex);
-          // Reliable full-frame texImage2D avoids iOS WebKit texSubImage2D WebP zero-buffer glitches
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texSource);
-          state.uploadedFrameIdx = activeIdx;
-        }
+      const hasFrame =
+        activeIdx !== -1 &&
+        (!!frameTextures[activeIdx] || uploadSingleGpuFrame(activeIdx));
+      if (hasFrame) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, frameTextures[activeIdx]);
       }
 
-      const frameMix = hasFrame && state.uploadedFrameIdx !== -1
+      const frameMix = hasFrame
         ? firstFrameReadyAt
           ? smoothstep(0, 1, (now - firstFrameReadyAt) / 260)
           : 1
         : 0;
 
-      const cw = state.cw;
-      const ch = state.ch;
-      const aspect = cw / Math.max(1, ch);
-      const isPortraitCam = aspect < 0.85;
-
       const hInv = (hasFrame ? hInvCache[activeIdx] : hInvCache[0]) || identityMat3;
       const hasLcd = !hasFrame || hInvCache[activeIdx] !== null;
 
-      if (hasLcd && p < 0.96) {
-        if (reel.setOrientation(isPortraitCam)) {
+      if (hasLcd && p < 0.82) {
+        if (reel.setOrientation(isPortraitCam, isConstrainedMobile)) {
           reelTexAllocated = false;
+          lastReelUploadMs = 0;
         }
+        // Throttle LCD 2D redraw + GPU upload to ~35fps cinema cadence when stable to reserve full 120Hz for camera scroll
         const hudAlpha = clamp01((p - 0.16) / 0.18) * (1 - clamp01((p - 0.72) / 0.16));
         const canvasTitleAlpha = smoothstep(isPortraitCam ? 0.14 : 0.22, isPortraitCam ? 0.22 : 0.25, p);
-        reel.setHudOpacity(hudAlpha);
-        reel.setTitleOpacity(canvasTitleAlpha);
-        reel.update(now);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, reelTex);
-        if (!reelTexAllocated) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, reel.canvas);
-          reelTexAllocated = true;
-        } else {
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, reel.canvas);
+        const needFastTitleSync = canvasTitleAlpha > 0.01 && canvasTitleAlpha < 0.99;
+        if (!reelTexAllocated || needFastTitleSync || now - lastReelUploadMs >= 28) {
+          reel.setHudOpacity(hudAlpha);
+          reel.setTitleOpacity(canvasTitleAlpha);
+          reel.update(now);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, reelTex);
+          if (!reelTexAllocated) {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, reel.canvas);
+            reelTexAllocated = true;
+          } else {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, reel.canvas);
+          }
+          lastReelUploadMs = now;
         }
       }
 
@@ -626,10 +665,14 @@ export default function CameraScrollHero({ onNavigate }) {
       if (io) io.disconnect();
       gsapCtx.revert();
       if (ro) ro.disconnect();
+      window.removeEventListener('scroll', onScrollWake);
       window.removeEventListener('resize', resizeCanvas);
       window.removeEventListener('orientationchange', handleResize);
-      frames.forEach((f) => {
+      frameSources.forEach((f) => {
         if (f && typeof f.close === 'function') f.close();
+      });
+      frameTextures.forEach((tex) => {
+        if (tex) gl.deleteTexture(tex);
       });
       gl.deleteTexture(frameTex);
       gl.deleteTexture(reelTex);
@@ -651,7 +694,7 @@ export default function CameraScrollHero({ onNavigate }) {
     <section
       id="opening"
       ref={sectionRef}
-      className="relative h-[172vh] sm:h-[195vh] bg-[#010101]"
+      className="relative h-[215svh] sm:h-[195vh] bg-[#010101]"
     >
       {/* Sticky Pure-Black Zero-Lag WebGL Projective Stage */}
       <div
