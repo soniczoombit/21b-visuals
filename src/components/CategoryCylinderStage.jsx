@@ -12,10 +12,11 @@ function getStageProjection(aspect, vhCss = 900) {
   const portraitBlend = Math.max(0, Math.min(1, (1.15 - aspect) / 0.68));
   const shortBlend = vhCss > 0 && vhCss < 520 ? Math.max(0, Math.min(1, (520 - vhCss) / 140)) : 0;
   const tanFovDesktop = Math.max(0.425, Math.min(0.54, 0.72 / Math.max(0.6, aspect)));
-  const tanFovPortrait = Math.max(0.54, Math.min(0.84, 0.345 / Math.max(0.38, aspect)));
+  const tanFovPortrait = Math.max(0.54, Math.min(0.82, 0.335 / Math.max(0.38, aspect)));
   const tanFov = tanFovDesktop + (tanFovPortrait - tanFovDesktop) * portraitBlend;
-  const halfBandH = (0.365 + (0.54 - 0.365) * portraitBlend) * (1 - 0.28 * shortBlend);
-  const nyShift = (0.075 + 0.012 * portraitBlend) - 0.08 * shortBlend;
+  // Preserve natural 1.43:1 wide box proportion on phones (zero vertical stretching) while compacting short landscape
+  const halfBandH = (0.365 - 0.008 * portraitBlend) * (1 - 0.28 * shortBlend);
+  const nyShift = (0.075 - 0.015 * portraitBlend) - 0.08 * shortBlend;
   return { tanFov, halfBandH, nyShift };
 }
 

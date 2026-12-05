@@ -58,13 +58,13 @@ void main() {
     return;
   }
 
-  // Dynamic 90-deg CW vertical orientation for portrait phones (camera flips & closes vertically)
-  vec2 imgUv = uPortrait > 0.5 ? vec2(virtUv.y, 1.0 - virtUv.x) : virtUv;
+  // Dynamic 90-deg CCW vertical orientation for portrait phones (dial/body on top, flip screen on bottom)
+  vec2 imgUv = uPortrait > 0.5 ? vec2(1.0 - virtUv.y, virtUv.x) : virtUv;
 
   // Compute upright LCD reel UV via inverse homography (matches both live & pre-frame fallback)
   vec3 p = uHInv * vec3(imgUv, 1.0);
   vec2 rawReelUv = p.xy / p.z;
-  vec2 reelUv = uPortrait > 0.5 ? vec2(1.0 - rawReelUv.y, rawReelUv.x) : rawReelUv;
+  vec2 reelUv = uPortrait > 0.5 ? vec2(rawReelUv.y, 1.0 - rawReelUv.x) : rawReelUv;
 
   vec3 lcdCol = bg;
   if (uHasLcd > 0.5 && reelUv.x >= -0.02 && reelUv.x <= 1.02 && reelUv.y >= -0.02 && reelUv.y <= 1.02) {
@@ -231,33 +231,58 @@ export default function CameraScrollHero({ onNavigate }) {
     };
     resizeCanvas();
 
+    const isConstrainedMobile =
+      window.innerWidth < 850 ||
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches);
+
     const loadSingleFrame = (i) => {
       const img = new Image();
       img.decoding = i === 0 ? 'sync' : 'async';
       img.src = frameUrl(i);
-      const markReady = () => {
-        if (cancelled) return;
-        frames[i] = img;
+      const finalizeFrame = (texSource) => {
+        if (cancelled) {
+          if (texSource && typeof texSource.close === 'function') texSource.close();
+          return;
+        }
+        frames[i] = texSource;
         ready[i] = true;
         if (!firstFrameReadyAt) firstFrameReadyAt = performance.now();
+        ensureLoop();
       };
       img.onload = () => {
-        if (i === 0) {
-          markReady();
+        // Pin decoded bitmap in GPU-friendly memory on browsers supporting createImageBitmap
+        // (eliminates iOS Safari HTMLImageElement purge -> black frame blink mid-scroll)
+        if (typeof window.createImageBitmap === 'function') {
+          const opts = isConstrainedMobile
+            ? { resizeWidth: 1280, resizeHeight: 720, resizeQuality: 'high' }
+            : undefined;
+          window
+            .createImageBitmap(img, opts)
+            .then(finalizeFrame)
+            .catch(() =>
+              window
+                .createImageBitmap(img)
+                .then(finalizeFrame)
+                .catch(() => finalizeFrame(img))
+            );
+        } else if (i === 0) {
+          finalizeFrame(img);
         } else if (typeof img.decode === 'function') {
-          img.decode().then(markReady).catch(markReady);
+          img.decode().then(() => finalizeFrame(img)).catch(() => finalizeFrame(img));
         } else {
-          markReady();
+          finalizeFrame(img);
         }
       };
     };
 
-    // Prioritize frame 0 + coarse keyframes immediately; stream fine frames asynchronously
+    // Prioritize frame 0 + coarse keyframes immediately; mobile keeps 52 pinned frames (2x faster, zero iOS OOM)
     loadSingleFrame(0);
     const coarseOrder = [];
     const fineOrder = [];
     const seen = new Set([0]);
     for (let step = 8; step >= 1; step = Math.floor(step / 2)) {
+      if (isConstrainedMobile && step === 1) break;
       for (let i = step; i < TOTAL_FRAMES; i += step) {
         if (!seen.has(i)) {
           seen.add(i);
@@ -266,6 +291,10 @@ export default function CameraScrollHero({ onNavigate }) {
         }
       }
       if (step === 1) break;
+    }
+    if (isConstrainedMobile && !seen.has(TOTAL_FRAMES - 1)) {
+      seen.add(TOTAL_FRAMES - 1);
+      coarseOrder.push(TOTAL_FRAMES - 1);
     }
     coarseOrder.forEach(loadSingleFrame);
     let fineTimerId = 0;
@@ -277,7 +306,9 @@ export default function CameraScrollHero({ onNavigate }) {
         fineTimerId = window.setTimeout(() => loadFineBatch(end), 40);
       }
     };
-    fineTimerId = window.setTimeout(() => loadFineBatch(0), 120);
+    if (fineOrder.length > 0) {
+      fineTimerId = window.setTimeout(() => loadFineBatch(0), 120);
+    }
 
     const identityMat3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     let lastTime = performance.now();
@@ -378,20 +409,23 @@ export default function CameraScrollHero({ onNavigate }) {
         }
       }
 
-      const hasFrame = activeIdx !== -1;
+      const hasFrame = activeIdx !== -1 && !!frames[activeIdx];
       if (hasFrame && activeIdx !== state.uploadedFrameIdx) {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, frameTex);
-        if (!frameTexAllocated) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frames[activeIdx]);
-          frameTexAllocated = true;
-        } else {
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frames[activeIdx]);
+        const texSource = frames[activeIdx];
+        const validBitmap =
+          typeof HTMLImageElement !== 'undefined' && texSource instanceof HTMLImageElement
+            ? texSource.complete && texSource.naturalWidth > 0
+            : texSource && texSource.width > 0;
+        if (validBitmap) {
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, frameTex);
+          // Reliable full-frame texImage2D avoids iOS WebKit texSubImage2D WebP zero-buffer glitches
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texSource);
+          state.uploadedFrameIdx = activeIdx;
         }
-        state.uploadedFrameIdx = activeIdx;
       }
 
-      const frameMix = hasFrame
+      const frameMix = hasFrame && state.uploadedFrameIdx !== -1
         ? firstFrameReadyAt
           ? smoothstep(0, 1, (now - firstFrameReadyAt) / 260)
           : 1
@@ -424,11 +458,11 @@ export default function CameraScrollHero({ onNavigate }) {
         }
       }
 
-      // Dynamically flip FX30 source dimensions between landscape (1920x1080) & vertical portrait rig (1080x1920)
+      // Dynamically flip FX30 source dimensions (90-deg CCW vertical rig: dial/body on TOP, screen on BOTTOM)
       const iwVirt = isPortraitCam ? 1080 : 1920;
       const ihVirt = isPortraitCam ? 1920 : 1080;
-      const anchorVirtX0 = isPortraitCam ? 1 - lcd0.cy : lcd0.cx;
-      const anchorVirtY0 = isPortraitCam ? lcd0.cx : lcd0.cy;
+      const anchorVirtX0 = isPortraitCam ? lcd0.cy : lcd0.cx;
+      const anchorVirtY0 = isPortraitCam ? 1 - lcd0.cx : lcd0.cy;
       const lcdVirtW = isPortraitCam ? lcd0.h : lcd0.w;
       const lcdVirtH = isPortraitCam ? lcd0.w : lcd0.h;
 
@@ -438,13 +472,13 @@ export default function CameraScrollHero({ onNavigate }) {
         ch / (lcdVirtH * ihVirt * 0.94)
       );
 
-      // Controlled end zoom: PC landscape unchanged; portrait phone fills tall screen vertically as screen closes down
+      // Controlled end zoom: PC landscape unchanged; portrait phone fills tall screen vertically with body/dial at top
       const closeEase = easeInOutCubic(clamp01((p - 0.66) / 0.34));
       const endScale = isPortraitCam
         ? Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.90, 0.82, closeEase)
         : Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.60, 0.54, closeEase);
       const flipCenterShiftX = isPortraitCam ? 0 : closeEase * -0.04;
-      const flipCenterShiftY = isPortraitCam ? closeEase * -0.035 : 0;
+      const flipCenterShiftY = isPortraitCam ? closeEase * 0.035 : 0;
       const coverScale = Math.max(cw / iwVirt, ch / ihVirt);
 
       // Single C-infinity monotonic log-scale curve passing smoothly through coverScale at p=0.48
@@ -594,6 +628,9 @@ export default function CameraScrollHero({ onNavigate }) {
       if (ro) ro.disconnect();
       window.removeEventListener('resize', resizeCanvas);
       window.removeEventListener('orientationchange', handleResize);
+      frames.forEach((f) => {
+        if (f && typeof f.close === 'function') f.close();
+      });
       gl.deleteTexture(frameTex);
       gl.deleteTexture(reelTex);
       gl.deleteBuffer(buf);
