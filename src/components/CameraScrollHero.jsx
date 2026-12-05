@@ -1,0 +1,778 @@
+import React, { useEffect, useRef } from 'react';
+import gsap from 'gsap';
+import { ScrollTrigger } from 'gsap/ScrollTrigger';
+import { ArrowDown, Camera, Play } from 'lucide-react';
+import { studioConfig } from '../config/studioConfig';
+import { CinemaReelEngine } from '../engine/cinemaReelCanvas';
+import { computeInvHomographyMat3, computeMatrix3d } from '../utils/homography';
+
+gsap.registerPlugin(ScrollTrigger);
+
+const TOTAL_FRAMES = 102;
+const frameUrl = (index) =>
+  `/fx30-frames/f_${String(index + 1).padStart(4, '0')}.webp`;
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const expLerp = (a, b, t) => a * Math.pow(b / a, t);
+const smoothstep = (edge0, edge1, x) => {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+};
+const easeInOutCubic = (t) =>
+  t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+const VERT_SRC = `
+attribute vec2 aPos;
+varying vec2 vScreenUv;
+void main() {
+  vScreenUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`;
+
+const FRAG_SRC = `
+precision highp float;
+varying vec2 vScreenUv;
+uniform sampler2D uFrameTex;
+uniform sampler2D uReelTex;
+uniform vec2 uImgOffset;
+uniform vec2 uImgSize;
+uniform mat3 uHInv;
+uniform float uHasFrame;
+uniform float uHasLcd;
+
+void main() {
+  vec3 bg = vec3(1.0 / 255.0);
+
+  if (uHasFrame < 0.5) {
+    vec2 rUv = (vScreenUv - uImgOffset) / uImgSize;
+    if (rUv.x < 0.0 || rUv.x > 1.0 || rUv.y < 0.0 || rUv.y > 1.0) {
+      gl_FragColor = vec4(bg, 1.0);
+      return;
+    }
+    gl_FragColor = vec4(texture2D(uReelTex, rUv).rgb, 1.0);
+    return;
+  }
+
+  vec2 imgUv = (vScreenUv - uImgOffset) / uImgSize;
+  if (imgUv.x < 0.0 || imgUv.x > 1.0 || imgUv.y < 0.0 || imgUv.y > 1.0) {
+    gl_FragColor = vec4(bg, 1.0);
+    return;
+  }
+
+  vec4 cam = texture2D(uFrameTex, imgUv);
+
+  if (uHasLcd > 0.5 && cam.a < 0.996) {
+    // Eliminate any residual green-screen chroma spill along the anti-aliased LCD bezel edge
+    cam.g = min(cam.g, max(cam.r, cam.b));
+    vec3 p = uHInv * vec3(imgUv, 1.0);
+    vec2 reelUv = p.xy / p.z;
+    vec3 lcdCol = bg;
+    if (reelUv.x >= -0.02 && reelUv.x <= 1.02 && reelUv.y >= -0.02 && reelUv.y <= 1.02) {
+      vec2 clamped = clamp(reelUv, 0.0, 1.0);
+      lcdCol = texture2D(uReelTex, clamped).rgb * 0.96;
+    }
+    vec3 col = mix(lcdCol, cam.rgb, cam.a);
+    gl_FragColor = vec4(col, 1.0);
+  } else {
+    gl_FragColor = vec4(cam.rgb, 1.0);
+  }
+}
+`;
+
+function compileShader(gl, type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  return s;
+}
+
+export default function CameraScrollHero({ onNavigate }) {
+  const sectionRef = useRef(null);
+  const stageRef = useRef(null);
+  const canvasRef = useRef(null);
+  const heroStaticRef = useRef(null);
+  const heroStaticBtnRef = useRef(null);
+  const heroStaticImgRef = useRef(null);
+  const heroStaticRuleRef = useRef(null);
+  const heroStaticTagRef = useRef(null);
+  const heroStaticSerifRef = useRef(null);
+  const heroTrackedRef = useRef(null);
+  const ctaOverlayRef = useRef(null);
+  const scrollHintRef = useRef(null);
+  const telemetryRef = useRef(null);
+
+  useEffect(() => {
+    const section = sectionRef.current;
+    const stage = stageRef.current;
+    const canvas = canvasRef.current;
+    if (!section || !stage || !canvas) return;
+
+    const gl =
+      canvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance' }) ||
+      canvas.getContext('webgl', { alpha: false, antialias: true, powerPreference: 'high-performance' });
+    if (!gl) return;
+
+    // 1. Compile 1-pass projective homography + RGBA composite shader
+    const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    const aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    const uFrameTexLoc = gl.getUniformLocation(prog, 'uFrameTex');
+    const uReelTexLoc = gl.getUniformLocation(prog, 'uReelTex');
+    const uImgOffsetLoc = gl.getUniformLocation(prog, 'uImgOffset');
+    const uImgSizeLoc = gl.getUniformLocation(prog, 'uImgSize');
+    const uHInvLoc = gl.getUniformLocation(prog, 'uHInv');
+    const uHasFrameLoc = gl.getUniformLocation(prog, 'uHasFrame');
+    const uHasLcdLoc = gl.getUniformLocation(prog, 'uHasLcd');
+
+    const createTex = () => {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return tex;
+    };
+
+    const frameTex = createTex();
+    const reelTex = createTex();
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+
+    // 2. Live 1400x1000 (exact 1.40:1 FX30 LCD aspect ratio, 2.25x lighter GPU upload) Calm Porsche 911 GT3 RS Loop
+    const reel = new CinemaReelEngine(1400, 1000);
+
+    let cancelled = false;
+    let frameTexAllocated = false;
+    let reelTexAllocated = false;
+    const frames = new Array(TOTAL_FRAMES).fill(null);
+    const ready = new Array(TOTAL_FRAMES).fill(false);
+    let hInvCache = new Array(TOTAL_FRAMES).fill(null);
+    let cornersCache = new Array(TOTAL_FRAMES).fill(null);
+    // Exact normalized center & size of f_0001's inner LCD rect (updated from corners.json[0])
+    const lcd0 = { cx: 0.5335, cy: 0.518, w: 0.575, h: 0.73 };
+    let staticLayoutKey = '';
+
+    fetch('/fx30-frames/corners.json')
+      .then((r) => r.json())
+      .then((data) => {
+        if (cancelled) return;
+        const corners = data.corners || [];
+        for (let i = 0; i < corners.length; i++) {
+          if (corners[i]) {
+            cornersCache[i] = corners[i];
+            hInvCache[i] = computeInvHomographyMat3(corners[i]);
+          }
+        }
+        if (corners[0]) {
+          const c0 = corners[0];
+          const minX = Math.max(c0[0][0], c0[3][0]);
+          const maxX = Math.min(c0[1][0], c0[2][0]);
+          const minY = Math.max(c0[0][1], c0[1][1]);
+          const maxY = Math.min(c0[3][1], c0[2][1]);
+          lcd0.cx = (minX + maxX) * 0.5;
+          lcd0.cy = (minY + maxY) * 0.5;
+          lcd0.w = Math.max(0.2, maxX - minX);
+          lcd0.h = Math.max(0.2, maxY - minY);
+          staticLayoutKey = '';
+        }
+      })
+      .catch(() => {});
+
+    const state = {
+      targetProgress: 0,
+      smoothProgress: 0,
+      uploadedFrameIdx: -1,
+      cw: 1280,
+      ch: 800,
+      dpr: 1,
+      inView: true,
+    };
+
+    const resizeCanvas = () => {
+      const vw = stage.clientWidth || window.innerWidth;
+      const vh = stage.clientHeight || window.innerHeight;
+      const rawDpr = window.devicePixelRatio || 1;
+      const dpr = vw >= 1600 ? Math.min(rawDpr, 1.5) : Math.min(rawDpr, 2);
+      const cw = Math.round(vw * dpr);
+      const ch = Math.round(vh * dpr);
+      canvas.width = cw;
+      canvas.height = ch;
+      state.cw = cw;
+      state.ch = ch;
+      state.dpr = dpr;
+      staticLayoutKey = '';
+      gl.viewport(0, 0, cw, ch);
+    };
+    resizeCanvas();
+
+    const loadSingleFrame = (i) => {
+      const img = new Image();
+      img.decoding = i === 0 ? 'sync' : 'async';
+      img.src = frameUrl(i);
+      const markReady = () => {
+        if (cancelled) return;
+        frames[i] = img;
+        ready[i] = true;
+      };
+      img.onload = () => {
+        if (i === 0) {
+          markReady();
+        } else if (typeof img.decode === 'function') {
+          img.decode().then(markReady).catch(markReady);
+        } else {
+          markReady();
+        }
+      };
+    };
+
+    // Prioritize frame 0 + coarse keyframes immediately; stream fine frames asynchronously
+    loadSingleFrame(0);
+    const coarseOrder = [];
+    const fineOrder = [];
+    const seen = new Set([0]);
+    for (let step = 8; step >= 1; step = Math.floor(step / 2)) {
+      for (let i = step; i < TOTAL_FRAMES; i += step) {
+        if (!seen.has(i)) {
+          seen.add(i);
+          if (step >= 2) coarseOrder.push(i);
+          else fineOrder.push(i);
+        }
+      }
+      if (step === 1) break;
+    }
+    coarseOrder.forEach(loadSingleFrame);
+    let fineTimerId = 0;
+    const loadFineBatch = (start = 0) => {
+      if (cancelled || start >= fineOrder.length) return;
+      const end = Math.min(start + 10, fineOrder.length);
+      for (let i = start; i < end; i++) loadSingleFrame(fineOrder[i]);
+      if (end < fineOrder.length) {
+        fineTimerId = window.setTimeout(() => loadFineBatch(end), 40);
+      }
+    };
+    fineTimerId = window.setTimeout(() => loadFineBatch(0), 120);
+
+    const identityMat3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let lastTime = performance.now();
+    let rafId = 0;
+
+    function ensureLoop() {
+      if (!cancelled && !rafId && (state.inView || Math.abs(state.targetProgress - state.smoothProgress) > 0.00025)) {
+        lastTime = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    // 3. Fast, effortless scroll-only GSAP ScrollTrigger across runway
+    const gsapCtx = gsap.context(() => {
+      ScrollTrigger.create({
+        trigger: section,
+        start: 'top top',
+        end: 'bottom bottom',
+        scrub: true,
+        onUpdate: (self) => {
+          state.targetProgress = self.progress;
+          ensureLoop();
+        },
+      });
+    }, section);
+
+    const handleResize = () => {
+      resizeCanvas();
+      ScrollTrigger.refresh();
+      ensureLoop();
+    };
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            resizeCanvas();
+            ensureLoop();
+          })
+        : null;
+    if (ro) ro.observe(stage);
+    window.addEventListener('resize', resizeCanvas);
+    window.addEventListener('orientationchange', handleResize);
+
+    const io =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            ([entry]) => {
+              state.inView = !!entry?.isIntersecting;
+              if (state.inView) {
+                lastTime = performance.now();
+                ensureLoop();
+              }
+            },
+            { rootMargin: '140px 0px' }
+          )
+        : null;
+    if (io) io.observe(section);
+
+    function tick(now) {
+      rafId = 0;
+      if (cancelled) return;
+
+      const dt = Math.min(0.05, (now - lastTime) * 0.001);
+      lastTime = now;
+
+      const damp = 1 - Math.exp(-15 * dt);
+      state.smoothProgress += (state.targetProgress - state.smoothProgress) * damp;
+      const settled = Math.abs(state.targetProgress - state.smoothProgress) < 0.00025;
+      if (settled) {
+        state.smoothProgress = state.targetProgress;
+      }
+
+      if (state.inView || !settled) {
+        rafId = requestAnimationFrame(tick);
+      }
+
+      const p = state.smoothProgress;
+
+      // Seamless gentle scroll sequence pull-back across the runway
+      const seqP = clamp01((p - 0.04) / 0.96);
+      const frameIdx = Math.min(
+        TOTAL_FRAMES - 1,
+        Math.max(0, Math.round(seqP * (TOTAL_FRAMES - 1)))
+      );
+
+      let activeIdx = -1;
+      if (ready[frameIdx]) {
+        activeIdx = frameIdx;
+      } else {
+        for (let off = 1; off < TOTAL_FRAMES; off++) {
+          if (frameIdx - off >= 0 && ready[frameIdx - off]) {
+            activeIdx = frameIdx - off;
+            break;
+          }
+          if (frameIdx + off < TOTAL_FRAMES && ready[frameIdx + off]) {
+            activeIdx = frameIdx + off;
+            break;
+          }
+        }
+      }
+
+      const hasFrame = activeIdx !== -1;
+      if (hasFrame && activeIdx !== state.uploadedFrameIdx) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, frameTex);
+        if (!frameTexAllocated) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frames[activeIdx]);
+          frameTexAllocated = true;
+        } else {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frames[activeIdx]);
+        }
+        state.uploadedFrameIdx = activeIdx;
+      }
+
+      const hInv = hasFrame ? hInvCache[activeIdx] : identityMat3;
+      const hasLcd = !hasFrame || hInv !== null;
+
+      if (hasLcd && p < 0.96) {
+        const hudAlpha = clamp01((p - 0.16) / 0.18) * (1 - clamp01((p - 0.72) / 0.16));
+        const canvasTitleAlpha = smoothstep(0.22, 0.25, p);
+        reel.setHudOpacity(hudAlpha);
+        reel.setTitleOpacity(canvasTitleAlpha);
+        reel.update(now);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, reelTex);
+        if (!reelTexAllocated) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, reel.canvas);
+          reelTexAllocated = true;
+        } else {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, reel.canvas);
+        }
+      }
+
+      const cw = state.cw;
+      const ch = state.ch;
+      const iw = 1920;
+      const ih = 1080;
+
+      // Exact start zoom locked to f_0001's inner LCD rect (zero bezel at p=0)
+      const zoomStartScale = Math.max(
+        cw / (lcd0.w * iw * 0.95),
+        ch / (lcd0.h * ih * 0.94)
+      );
+
+      // Controlled end zoom: desktop unchanged; portrait/narrow screens boost scale so the FX30 body isn't tiny
+      const aspect = cw / Math.max(1, ch);
+      const closeEase = easeInOutCubic(clamp01((p - 0.66) / 0.34));
+      const portraitBoost = lerp(1.0, 1.48, clamp01((1.15 - aspect) / 0.65));
+      const endScale = Math.min(cw / iw, ch / ih) * portraitBoost * lerp(0.60, 0.54, closeEase);
+      const flipCenterShift = closeEase * -0.04 * clamp01((aspect - 0.35) / 0.8);
+      const coverScale = Math.max(cw / iw, ch / ih);
+
+      // Single C-infinity monotonic log-scale curve passing smoothly through coverScale at p=0.48
+      // Eliminates the mid-scroll velocity jump while keeping the grip uncapped and final size identical
+      const u = clamp01(p / 0.96);
+      const logRatio = Math.log(coverScale / zoomStartScale) / Math.log(endScale / zoomStartScale);
+      const k = Math.max(0.28, Math.min(0.62, Number.isFinite(logRatio) ? logRatio : 0.4));
+      const fScale = u * u * (3 - 2 * u) + (k - 0.5) * 16 * u * u * (1 - u) * (1 - u);
+      const curScale = expLerp(zoomStartScale, endScale, fScale);
+
+      const anchorX = lerp(lcd0.cx, 0.5, smoothstep(0, 0.5, p));
+      const anchorY = lerp(lcd0.cy, 0.5, smoothstep(0, 0.5, p));
+      const dw = iw * curScale;
+      const dh = ih * curScale;
+      const offX = 0.5 - (anchorX * dw) / cw + flipCenterShift;
+      const offY = 0.5 - (anchorY * dh) / ch;
+
+      gl.uniform1i(uFrameTexLoc, 0);
+      gl.uniform1i(uReelTexLoc, 1);
+      if (hasFrame) {
+        gl.uniform2f(uImgOffsetLoc, offX, offY);
+        gl.uniform2f(uImgSizeLoc, dw / cw, dh / ch);
+      } else {
+        const cover = Math.max(cw / iw, ch / ih);
+        gl.uniform2f(uImgOffsetLoc, ((cw - iw * cover) * 0.5) / cw, ((ch - ih * cover) * 0.5) / ch);
+        gl.uniform2f(uImgSizeLoc, (iw * cover) / cw, (ih * cover) / ch);
+      }
+      gl.uniformMatrix3fv(uHInvLoc, false, hInv || identityMat3);
+      gl.uniform1f(uHasFrameLoc, hasFrame ? 1.0 : 0.0);
+      gl.uniform1f(uHasLcdLoc, hasLcd ? 1.0 : 0.0);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      // Sync crisp native DOM lockup at rest + responsive narrow-phone smooth transition vs desktop/tablet 3D planar sticker
+      const dpr = state.dpr || 1;
+      const vwCss = cw / dpr;
+      const vhCss = ch / dpr;
+      const isNarrowPortrait = vwCss < 640 && vwCss < vhCss;
+      const isShortLandscape = vhCss < 500;
+      const lcdScreenH = (dh * lcd0.h) / dpr;
+      const lcdCenterX = (offX * cw + lcd0.cx * dw) / dpr;
+      const lcdCenterY = (offY * ch + lcd0.cy * dh) / dpr;
+      const isResting = p <= 0.003;
+
+      if (heroStaticRef.current && heroStaticBtnRef.current) {
+        const showStatic = isResting || isNarrowPortrait;
+        const staticAlpha = isNarrowPortrait ? clamp01(1 - p / 0.18) : (isResting ? 1 : 0);
+        if (showStatic && staticAlpha > 0.01) {
+          const layoutKey = `${Math.round(vwCss)}x${Math.round(vhCss)}:${isNarrowPortrait ? 1 : 0}`;
+          if (staticLayoutKey !== layoutKey && (isResting || !staticLayoutKey)) {
+            staticLayoutKey = layoutKey;
+            const baseS = lcdScreenH / 750;
+            const s = isNarrowPortrait
+              ? Math.min(baseS, Math.max(0.58, vwCss / 520), vhCss / 740)
+              : isShortLandscape
+                ? Math.min(baseS, Math.max(0.52, vhCss / 560))
+                : baseS;
+            const rawTopPx = lcdCenterY - 91.875 * s;
+            const topPx = Math.round(
+              isShortLandscape
+                ? Math.min(rawTopPx, vhCss * 0.21)
+                : isNarrowPortrait
+                  ? Math.max(vhCss * 0.25, Math.min(rawTopPx, vhCss * 0.31))
+                  : rawTopPx
+            );
+            const leftOffset = Math.round(lcdCenterX - vwCss * 0.5);
+            heroStaticBtnRef.current.style.marginTop = `${topPx}px`;
+            heroStaticBtnRef.current.style.marginLeft = isNarrowPortrait ? '0px' : `${leftOffset * 2}px`;
+            if (heroStaticImgRef.current) {
+              heroStaticImgRef.current.style.height = `${Math.round(108.75 * s)}px`;
+            }
+            if (heroStaticRuleRef.current) {
+              heroStaticRuleRef.current.style.marginTop = `${Math.round(31.875 * s)}px`;
+              heroStaticRuleRef.current.style.width = `${Math.round(100 * s)}px`;
+            }
+            if (heroStaticTagRef.current) {
+              heroStaticTagRef.current.style.marginTop = `${Math.round(20 * s)}px`;
+              heroStaticTagRef.current.style.fontSize = isNarrowPortrait
+                ? `${Math.max(10.5, 11 * s).toFixed(2)}px`
+                : `${(11 * s).toFixed(2)}px`;
+              heroStaticTagRef.current.style.columnGap = `${(12 * s).toFixed(2)}px`;
+            }
+            if (heroStaticSerifRef.current) {
+              heroStaticSerifRef.current.style.fontSize = isNarrowPortrait
+                ? `${Math.max(15, 16 * s).toFixed(2)}px`
+                : `${(16 * s).toFixed(2)}px`;
+            }
+          }
+          heroStaticRef.current.style.visibility = 'visible';
+          heroStaticRef.current.style.opacity = String(staticAlpha);
+          heroStaticBtnRef.current.style.transform = isNarrowPortrait
+            ? `scale(${lerp(1, 0.84, clamp01(p / 0.18))})`
+            : 'none';
+        } else {
+          heroStaticRef.current.style.visibility = 'hidden';
+          heroStaticRef.current.style.opacity = '0';
+        }
+      }
+
+      if (heroTrackedRef.current) {
+        const trackAlpha =
+          isResting || isNarrowPortrait ? 0 : 1 - smoothstep(0.22, 0.25, p);
+        heroTrackedRef.current.style.opacity = String(trackAlpha);
+        heroTrackedRef.current.style.visibility = trackAlpha > 0.02 ? 'visible' : 'hidden';
+
+        if (trackAlpha > 0.01) {
+          const activeCorners = hasFrame ? cornersCache[activeIdx] : null;
+          if (activeCorners) {
+            const dst = activeCorners.map(([nx, ny]) => ({
+              x: (offX * cw + nx * dw) / dpr,
+              y: (offY * ch + ny * dh) / dpr,
+            }));
+            heroTrackedRef.current.style.left = '0px';
+            heroTrackedRef.current.style.top = '0px';
+            heroTrackedRef.current.style.transformOrigin = '0 0';
+            heroTrackedRef.current.style.transform = computeMatrix3d(2100, 1500, dst);
+          } else {
+            const lockupScale = lcdScreenH / 1500;
+            heroTrackedRef.current.style.left = `${lcdCenterX}px`;
+            heroTrackedRef.current.style.top = `${lcdCenterY}px`;
+            heroTrackedRef.current.style.transformOrigin = '50% 50%';
+            heroTrackedRef.current.style.transform = `translate3d(-50%, -50%, 0) scale(${lockupScale})`;
+          }
+        }
+      }
+
+      if (ctaOverlayRef.current) {
+        const ctaAlpha = clamp01(1 - p / 0.09);
+        ctaOverlayRef.current.style.opacity = String(ctaAlpha);
+        ctaOverlayRef.current.style.transform = `translate3d(0, ${-p * 110}px, 0)`;
+        ctaOverlayRef.current.style.pointerEvents = ctaAlpha > 0.15 ? 'auto' : 'none';
+      }
+
+      if (scrollHintRef.current) {
+        scrollHintRef.current.style.opacity = String(clamp01(1 - p / 0.07));
+      }
+
+      if (telemetryRef.current) {
+        const telAlpha = clamp01((p - 0.22) / 0.16);
+        telemetryRef.current.style.opacity = String(telAlpha);
+        telemetryRef.current.style.transform = `translate3d(0, ${(1 - telAlpha) * 14}px, 0)`;
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(fineTimerId);
+      cancelAnimationFrame(rafId);
+      if (io) io.disconnect();
+      gsapCtx.revert();
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', resizeCanvas);
+      window.removeEventListener('orientationchange', handleResize);
+      gl.deleteTexture(frameTex);
+      gl.deleteTexture(reelTex);
+      gl.deleteBuffer(buf);
+      gl.deleteProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+    };
+  }, []);
+
+  const scrollToSection = (selector) => {
+    const el = document.querySelector(selector);
+    if (!el) return;
+    if (window.__lenis) window.__lenis.scrollTo(el, { duration: 1.05 });
+    else el.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  return (
+    <section
+      id="opening"
+      ref={sectionRef}
+      className="relative h-[172vh] sm:h-[195vh] bg-[#010101]"
+    >
+      {/* Sticky Pure-Black Zero-Lag WebGL Projective Stage */}
+      <div
+        ref={stageRef}
+        className="sticky top-0 h-viewport w-full overflow-hidden bg-[#010101]"
+      >
+        <canvas
+          ref={canvasRef}
+          className="absolute inset-0 block w-full h-full"
+        />
+
+        {/* Resting 1:1 Native DOM Hero Lockup (zero CSS transform / zero GPU blur at p=0) */}
+        <div
+          ref={heroStaticRef}
+          className="pointer-events-none absolute inset-0 z-20 flex justify-center items-start"
+        >
+          <button
+            ref={heroStaticBtnRef}
+            type="button"
+            onClick={() => scrollToSection('#portfolio')}
+            aria-label="XXIB Visuals — Explore Portfolio"
+            style={{ marginTop: '34vh' }}
+            className="pointer-events-auto group flex flex-col items-center cursor-pointer focus:outline-none px-4"
+          >
+            <img
+              ref={heroStaticImgRef}
+              src={studioConfig.logoWhiteSrc}
+              alt={studioConfig.productionName}
+              draggable={false}
+              style={{ height: '132px' }}
+              className="w-auto object-contain select-none transition-transform duration-500 ease-out group-hover:scale-[1.03]"
+            />
+
+            <span
+              ref={heroStaticRuleRef}
+              style={{ marginTop: '38px', width: '120px' }}
+              className="block h-px bg-gradient-to-r from-transparent via-[#C89B54]/85 to-transparent transition-all duration-500 group-hover:w-[168px] group-hover:via-[#C89B54]"
+            />
+
+            <div
+              ref={heroStaticTagRef}
+              style={{ marginTop: '24px', fontSize: '13px', columnGap: '14px' }}
+              className="flex flex-wrap sm:flex-nowrap sm:whitespace-nowrap items-center justify-center gap-y-1.5 font-medium uppercase tracking-[0.26em] text-[#F4F1EA]/95 transition-colors duration-300 group-hover:text-white"
+            >
+              <span>Commercial Photography</span>
+              <span className="text-[#C89B54] text-[0.85em]" aria-hidden="true">✦</span>
+              <span
+                ref={heroStaticSerifRef}
+                style={{
+                  fontSize: '19px',
+                  fontFamily: "'Instrument Serif', Georgia, serif",
+                }}
+                className="normal-case italic tracking-[0.05em] text-[#F4F1EA]"
+              >
+                Cinema Direction
+              </span>
+              <span className="text-[#C89B54] text-[0.85em]" aria-hidden="true">✦</span>
+              <span>Visual Storytelling</span>
+            </div>
+          </button>
+        </div>
+
+        {/* 2x Supersampled 3D-Tracked DOM Lockup (2100x1500 box, active only during scroll p: 0.003..0.13) */}
+        <div
+          ref={heroTrackedRef}
+          style={{
+            left: '0px',
+            top: '0px',
+            width: '2100px',
+            height: '1500px',
+            opacity: 0,
+            visibility: 'hidden',
+            transformOrigin: '0 0',
+          }}
+          className="pointer-events-none absolute z-20 will-change-transform"
+        >
+          <div
+            style={{ top: '566.25px', width: '1360px', height: '384px' }}
+            className="absolute left-1/2 -translate-x-1/2"
+          >
+            <img
+              src={studioConfig.logoWhiteSrc}
+              alt=""
+              draggable={false}
+              style={{ top: '0px', height: '217.5px' }}
+              className="absolute left-1/2 -translate-x-1/2 w-auto object-contain select-none"
+            />
+
+            <span
+              style={{ top: '281.25px' }}
+              className="absolute left-1/2 -translate-x-1/2 h-[2px] w-[200px] bg-gradient-to-r from-transparent via-[#C89B54]/85 to-transparent"
+            />
+
+            <div
+              style={{ top: '341.25px', fontSize: '22px', columnGap: '24px' }}
+              className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap flex items-center justify-center font-medium uppercase tracking-[0.26em] text-[#F4F1EA]/95"
+            >
+              <span className="-mr-[0.26em]">Commercial Photography</span>
+              <span className="text-[#C89B54] text-[18px]" aria-hidden="true">✦</span>
+              <span
+                className="normal-case italic text-[32px] tracking-[0.05em] -mr-[0.05em] text-[#F4F1EA]"
+                style={{ fontFamily: "'Instrument Serif', Georgia, serif" }}
+              >
+                Cinema Direction
+              </span>
+              <span className="text-[#C89B54] text-[18px]" aria-hidden="true">✦</span>
+              <span className="-mr-[0.26em]">Visual Storytelling</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Hero CTA Buttons (clean breathing room below spaced tagline) */}
+        <div
+          ref={ctaOverlayRef}
+          className="pointer-events-auto absolute inset-x-0 top-[70%] sm:top-[73%] [@media(max-height:500px)]:top-[67%] z-20 flex flex-wrap items-center justify-center gap-2.5 sm:gap-3.5 px-4 sm:px-6 will-change-transform"
+        >
+          <button
+            type="button"
+            onClick={() => scrollToSection('#portfolio')}
+            className="inline-flex items-center gap-2 sm:gap-2.5 px-5 sm:px-6 py-2.5 sm:py-3 [@media(max-height:500px)]:py-2 [@media(max-height:500px)]:px-4 rounded-full bg-[#F4F1EA] text-[#121318] text-xs sm:text-sm font-semibold hover:bg-white hover:scale-[1.03] active:scale-[0.98] transition-all shadow-[0_14px_35px_rgba(0,0,0,0.65)] cursor-pointer"
+          >
+            <Play size={14} className="fill-current" />
+            <span>{studioConfig.primaryCta}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => (onNavigate ? onNavigate('/enquire') : scrollToSection('#contact'))}
+            className="inline-flex items-center gap-2 px-5 sm:px-6 py-2.5 sm:py-3 [@media(max-height:500px)]:py-2 [@media(max-height:500px)]:px-4 rounded-full bg-[#E04F2D] text-white text-xs sm:text-sm font-semibold hover:bg-[#ef5f3c] hover:scale-[1.03] active:scale-[0.98] transition-all shadow-[0_14px_35px_rgba(224,79,45,0.42)] cursor-pointer"
+          >
+            <span>{studioConfig.secondaryCta}</span>
+          </button>
+        </div>
+
+        {/* Scroll Prompt */}
+        <div
+          ref={scrollHintRef}
+          style={{ bottom: 'max(1.25rem, env(safe-area-inset-bottom))' }}
+          className="pointer-events-none absolute left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1.5 sm:gap-2 text-[#F4F1EA]/85 px-4 text-center [@media(max-height:500px)]:hidden"
+        >
+          <span className="text-[9px] sm:text-[10px] font-mono uppercase tracking-[0.24em] sm:tracking-[0.28em] whitespace-nowrap">
+            Scroll to pull back & flip FX30
+          </span>
+          <ArrowDown size={15} className="animate-bounce" />
+        </div>
+
+        {/* Bottom Sony FX30 Telemetry */}
+        <div
+          ref={telemetryRef}
+          style={{ opacity: 0, bottom: 'max(1.125rem, env(safe-area-inset-bottom))' }}
+          className="pointer-events-none absolute inset-x-0 z-20 px-4 sm:px-10 flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 sm:gap-3"
+        >
+          <div className="flex flex-col gap-0.5 sm:gap-1">
+            <span className="text-xs sm:text-sm font-semibold tracking-wide text-[#F4F1EA]">
+              {studioConfig.clientName}
+            </span>
+            <div className="inline-flex items-center gap-2 text-[10px] sm:text-[11px] font-mono uppercase tracking-[0.2em] sm:tracking-[0.22em] text-[#C89B54]">
+              <Camera size={13} className="text-[#E04F2D]" />
+              <span>{studioConfig.cameraTelemetry.body}</span>
+            </div>
+            <p className="text-[11px] sm:text-xs text-[#F4F1EA]/75 font-mono">
+              {studioConfig.cameraTelemetry.lens} · {studioConfig.cameraTelemetry.codec}
+            </p>
+          </div>
+
+          <div className="pointer-events-auto flex items-center gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => scrollToSection('#portfolio')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#E04F2D] text-white text-xs font-semibold hover:bg-[#ef5f3c] transition-colors cursor-pointer"
+            >
+              <span>Curated Work</span>
+              <ArrowDown size={13} />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
