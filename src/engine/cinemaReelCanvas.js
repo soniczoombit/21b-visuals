@@ -10,6 +10,7 @@ export class CinemaReelEngine {
   constructor(width = 1400, height = 1000) {
     this.width = width;
     this.height = height;
+    this.isPortrait = false;
     this.canvas = document.createElement('canvas');
     this.canvas.width = width;
     this.canvas.height = height;
@@ -29,6 +30,7 @@ export class CinemaReelEngine {
       ...s,
       img: null,
       loaded: false,
+      loadedAt: 0,
     }));
 
     this.slides.forEach((slide, sIdx) => {
@@ -38,6 +40,7 @@ export class CinemaReelEngine {
       const markLoaded = () => {
         slide.img = img;
         slide.loaded = true;
+        slide.loadedAt = performance.now();
       };
       img.onload = () => {
         if (sIdx > 0 && typeof img.decode === 'function') {
@@ -59,6 +62,18 @@ export class CinemaReelEngine {
     this.forcedSlideIndex = null;
     this.currentSlideIndex = 0;
     this.onSlideChange = null;
+  }
+
+  setOrientation(portrait) {
+    const nextPortrait = !!portrait;
+    if (nextPortrait === this.isPortrait) return false;
+    this.isPortrait = nextPortrait;
+    this.width = nextPortrait ? 1000 : 1400;
+    this.height = nextPortrait ? 1400 : 1000;
+    this.canvas.width = this.width;
+    this.canvas.height = this.height;
+    this.cachedScrim = null;
+    return true;
   }
 
   setHudOpacity(val) {
@@ -144,16 +159,18 @@ export class CinemaReelEngine {
       return;
     }
 
-    // 2. Calm editorial Porsche 911 GT3 RS loop (10 slides x 3.5s = 35s full loop)
+    // 2. Calm, zero-jump Porsche 911 GT3 RS slideshow (4.2s/slide, continuous smoothstep crossfade)
     const total = this.slides.length;
-    const slideDuration = 3.5;
+    const slideDuration = 4.2;
     const cycle = (t / slideDuration) % total;
     const idx =
       this.forcedSlideIndex !== null
         ? this.forcedSlideIndex % total
         : Math.floor(cycle);
     const localProgress =
-      this.forcedSlideIndex !== null ? ((t % slideDuration) / slideDuration) : cycle - Math.floor(cycle);
+      this.forcedSlideIndex !== null
+        ? (t % slideDuration) / slideDuration
+        : cycle - Math.floor(cycle);
 
     if (idx !== this.currentSlideIndex) {
       this.currentSlideIndex = idx;
@@ -163,32 +180,53 @@ export class CinemaReelEngine {
     const activeSlide = this.slides[idx];
     const nextSlide = this.slides[(idx + 1) % total];
 
+    // Background base scrim before first image fades in
+    const bg = ctx.createLinearGradient(0, 0, w, h);
+    bg.addColorStop(0, '#14171f');
+    bg.addColorStop(0.55, '#1d1917');
+    bg.addColorStop(1, '#0c0d11');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Continuous motion function strictly monotonic from slide entry (age 0..1.35) so handoffs never snap
+    const drawSlideMotion = (slide, slideIdx, ageNorm, alpha = 1) => {
+      if (!slide || !slide.loaded || !slide.img || alpha <= 0.005) return;
+      const reveal = Math.min(1, (now - (slide.loadedAt || now)) / 420);
+      const effectiveAlpha = alpha * reveal * reveal * (3 - 2 * reveal);
+      if (effectiveAlpha <= 0.005) return;
+
+      const dirX = slideIdx % 2 === 0 ? 1 : -1;
+      const dirY = slideIdx % 3 === 0 ? 1 : -1;
+      const easedAge = Math.max(0, ageNorm);
+      const zoom = 1.015 + easedAge * 0.032;
+      const panX = dirX * (easedAge - 0.5) * 14;
+      const panY = dirY * (easedAge - 0.5) * 8;
+
+      ctx.save();
+      ctx.globalAlpha = effectiveAlpha;
+      this.drawImageCover(ctx, slide.img, w, h, zoom, panX, panY);
+      ctx.restore();
+    };
+
+    const crossStart = 0.66;
+    const nextIdx = (idx + 1) % total;
     if (activeSlide && activeSlide.loaded && activeSlide.img) {
-      const zoom = 1.015 + localProgress * 0.025;
-      const panX = Math.sin(t * 0.22 + idx) * 10;
-      const panY = Math.cos(t * 0.18 + idx) * 6;
-      this.drawImageCover(ctx, activeSlide.img, w, h, zoom, panX, panY);
+      drawSlideMotion(activeSlide, idx, localProgress, 1);
 
       if (
         this.forcedSlideIndex === null &&
-        localProgress > 0.82 &&
+        localProgress > crossStart &&
         nextSlide?.loaded &&
         nextSlide.img
       ) {
-        const blend = (localProgress - 0.82) / 0.18;
-        ctx.save();
-        ctx.globalAlpha = blend;
-        this.drawImageCover(ctx, nextSlide.img, w, h, 1.015, 0, 0);
-        ctx.restore();
+        const rawBlend = (localProgress - crossStart) / (1 - crossStart);
+        const blend = rawBlend * rawBlend * (3 - 2 * rawBlend);
+        // Next slide begins cleanly at negative lead-in (-0.34..0) matching handoff at localProgress=0
+        const nextAge = localProgress - 1.0;
+        drawSlideMotion(nextSlide, nextIdx, nextAge, blend);
       }
-    } else {
-      // Crisp warm-graphite fallback gradient before first image decodes
-      const bg = ctx.createLinearGradient(0, 0, w, h);
-      bg.addColorStop(0, '#1c1f28');
-      bg.addColorStop(0.55, '#2b2420');
-      bg.addColorStop(1, '#121318');
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
+    } else if (this.slides[0]?.loaded && this.slides[0]?.img) {
+      drawSlideMotion(this.slides[0], 0, 0.2, 1);
     }
 
     this.drawContrastGrade(ctx, w, h);
@@ -270,16 +308,16 @@ export class CinemaReelEngine {
     ctx.globalAlpha = alpha;
 
     const centerX = w * 0.5;
-    // Scale normalized to logical 2100x1500 (1.40:1 FX30 LCD aspect ratio)
-    const scale = h / 1500;
+    // Scale normalized uniformly to fit both 1400x1000 landscape and 1000x1400 portrait LCD cleanly
+    const scale = Math.min(w / 2100, h / 1500);
 
-    // 1. Main Brand Logo centered at 45% height, 14.5% height (matches DOM lockup pixel-for-pixel)
+    // 1. Main Brand Logo centered at 45% height
     ctx.save();
     ctx.shadowColor = 'rgba(0, 0, 0, 0.58)';
     ctx.shadowBlur = 28 * scale;
     ctx.shadowOffsetY = 6 * scale;
     if (this.logoLoaded && this.logoImg.naturalWidth > 0) {
-      const targetH = h * 0.145;
+      const targetH = 217.5 * scale;
       const ratio = this.logoImg.naturalWidth / this.logoImg.naturalHeight;
       const targetW = targetH * ratio;
       ctx.drawImage(
@@ -298,9 +336,9 @@ export class CinemaReelEngine {
     }
     ctx.restore();
 
-    // 2. Delicate warm-gold editorial hairline rule at 56.5% height
+    // 2. Delicate warm-gold editorial hairline rule
     const ruleHalf = 100 * scale;
-    const ruleY = h * 0.565;
+    const ruleY = h * 0.45 + 172 * scale;
     const grad = ctx.createLinearGradient(centerX - ruleHalf, ruleY, centerX + ruleHalf, ruleY);
     grad.addColorStop(0, 'rgba(200, 155, 84, 0)');
     grad.addColorStop(0.5, 'rgba(200, 155, 84, 0.78)');
@@ -308,7 +346,7 @@ export class CinemaReelEngine {
     ctx.fillStyle = grad;
     ctx.fillRect(centerX - ruleHalf, ruleY, ruleHalf * 2, Math.max(1, 2 * scale));
 
-    // 3. Matching editorial discipline strip at 60.5% height (uses native letterSpacing to match CSS)
+    // 3. Matching editorial discipline strip (uses native letterSpacing to match CSS)
     ctx.save();
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
@@ -392,10 +430,10 @@ export class CinemaReelEngine {
     ctx.save();
     ctx.globalAlpha = alpha;
 
-    const pad = 48;
-    const bracket = 38;
+    const pad = Math.round(36 * (Math.min(w, h) / 1000));
+    const bracket = Math.round(30 * (Math.min(w, h) / 1000));
     ctx.strokeStyle = 'rgba(246, 244, 238, 0.78)';
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2.2;
 
     const corners = [
       [pad, pad, 1, 1],

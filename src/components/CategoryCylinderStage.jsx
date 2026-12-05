@@ -14,8 +14,8 @@ function getStageProjection(aspect, vhCss = 900) {
   const tanFovDesktop = Math.max(0.425, Math.min(0.54, 0.72 / Math.max(0.6, aspect)));
   const tanFovPortrait = Math.max(0.54, Math.min(0.84, 0.345 / Math.max(0.38, aspect)));
   const tanFov = tanFovDesktop + (tanFovPortrait - tanFovDesktop) * portraitBlend;
-  const halfBandH = (0.365 + (0.50 - 0.365) * portraitBlend) * (1 - 0.28 * shortBlend);
-  const nyShift = (0.075 + 0.025 * portraitBlend) - 0.08 * shortBlend;
+  const halfBandH = (0.365 + (0.54 - 0.365) * portraitBlend) * (1 - 0.28 * shortBlend);
+  const nyShift = (0.075 + 0.012 * portraitBlend) - 0.08 * shortBlend;
   return { tanFov, halfBandH, nyShift };
 }
 

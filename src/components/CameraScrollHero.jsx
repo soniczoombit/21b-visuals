@@ -9,6 +9,12 @@ import { computeInvHomographyMat3, computeMatrix3d } from '../utils/homography';
 gsap.registerPlugin(ScrollTrigger);
 
 const TOTAL_FRAMES = 102;
+const FRAME0_CORNERS = [
+  [0.24492, 0.1538],
+  [0.82219, 0.15218],
+  [0.81984, 0.8854],
+  [0.24663, 0.88174],
+];
 const frameUrl = (index) =>
   `/fx30-frames/f_${String(index + 1).padStart(4, '0')}.webp`;
 
@@ -39,45 +45,48 @@ uniform sampler2D uReelTex;
 uniform vec2 uImgOffset;
 uniform vec2 uImgSize;
 uniform mat3 uHInv;
-uniform float uHasFrame;
+uniform float uFrameMix;
 uniform float uHasLcd;
+uniform float uPortrait;
 
 void main() {
   vec3 bg = vec3(1.0 / 255.0);
 
-  if (uHasFrame < 0.5) {
-    vec2 rUv = (vScreenUv - uImgOffset) / uImgSize;
-    if (rUv.x < 0.0 || rUv.x > 1.0 || rUv.y < 0.0 || rUv.y > 1.0) {
-      gl_FragColor = vec4(bg, 1.0);
-      return;
-    }
-    gl_FragColor = vec4(texture2D(uReelTex, rUv).rgb, 1.0);
-    return;
-  }
-
-  vec2 imgUv = (vScreenUv - uImgOffset) / uImgSize;
-  if (imgUv.x < 0.0 || imgUv.x > 1.0 || imgUv.y < 0.0 || imgUv.y > 1.0) {
+  vec2 virtUv = (vScreenUv - uImgOffset) / uImgSize;
+  if (virtUv.x < 0.0 || virtUv.x > 1.0 || virtUv.y < 0.0 || virtUv.y > 1.0) {
     gl_FragColor = vec4(bg, 1.0);
     return;
   }
 
-  vec4 cam = texture2D(uFrameTex, imgUv);
+  // Dynamic 90-deg CW vertical orientation for portrait phones (camera flips & closes vertically)
+  vec2 imgUv = uPortrait > 0.5 ? vec2(virtUv.y, 1.0 - virtUv.x) : virtUv;
 
+  // Compute upright LCD reel UV via inverse homography (matches both live & pre-frame fallback)
+  vec3 p = uHInv * vec3(imgUv, 1.0);
+  vec2 rawReelUv = p.xy / p.z;
+  vec2 reelUv = uPortrait > 0.5 ? vec2(1.0 - rawReelUv.y, rawReelUv.x) : rawReelUv;
+
+  vec3 lcdCol = bg;
+  if (uHasLcd > 0.5 && reelUv.x >= -0.02 && reelUv.x <= 1.02 && reelUv.y >= -0.02 && reelUv.y <= 1.02) {
+    lcdCol = texture2D(uReelTex, clamp(reelUv, 0.0, 1.0)).rgb * 0.96;
+  }
+
+  if (uFrameMix <= 0.002) {
+    gl_FragColor = vec4(lcdCol, 1.0);
+    return;
+  }
+
+  vec4 cam = texture2D(uFrameTex, imgUv);
+  vec3 frameCol;
   if (uHasLcd > 0.5 && cam.a < 0.996) {
     // Eliminate any residual green-screen chroma spill along the anti-aliased LCD bezel edge
     cam.g = min(cam.g, max(cam.r, cam.b));
-    vec3 p = uHInv * vec3(imgUv, 1.0);
-    vec2 reelUv = p.xy / p.z;
-    vec3 lcdCol = bg;
-    if (reelUv.x >= -0.02 && reelUv.x <= 1.02 && reelUv.y >= -0.02 && reelUv.y <= 1.02) {
-      vec2 clamped = clamp(reelUv, 0.0, 1.0);
-      lcdCol = texture2D(uReelTex, clamped).rgb * 0.96;
-    }
-    vec3 col = mix(lcdCol, cam.rgb, cam.a);
-    gl_FragColor = vec4(col, 1.0);
+    frameCol = mix(lcdCol, cam.rgb, cam.a);
   } else {
-    gl_FragColor = vec4(cam.rgb, 1.0);
+    frameCol = cam.rgb;
   }
+
+  gl_FragColor = vec4(mix(lcdCol, frameCol, uFrameMix), 1.0);
 }
 `;
 
@@ -139,8 +148,9 @@ export default function CameraScrollHero({ onNavigate }) {
     const uImgOffsetLoc = gl.getUniformLocation(prog, 'uImgOffset');
     const uImgSizeLoc = gl.getUniformLocation(prog, 'uImgSize');
     const uHInvLoc = gl.getUniformLocation(prog, 'uHInv');
-    const uHasFrameLoc = gl.getUniformLocation(prog, 'uHasFrame');
+    const uFrameMixLoc = gl.getUniformLocation(prog, 'uFrameMix');
     const uHasLcdLoc = gl.getUniformLocation(prog, 'uHasLcd');
+    const uPortraitLoc = gl.getUniformLocation(prog, 'uPortrait');
 
     const createTex = () => {
       const tex = gl.createTexture();
@@ -158,18 +168,26 @@ export default function CameraScrollHero({ onNavigate }) {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
 
-    // 2. Live 1400x1000 (exact 1.40:1 FX30 LCD aspect ratio, 2.25x lighter GPU upload) Calm Porsche 911 GT3 RS Loop
+    // 2. Live CinemaReelEngine (dynamically swaps between 1400x1000 landscape & 1000x1400 portrait)
     const reel = new CinemaReelEngine(1400, 1000);
 
     let cancelled = false;
     let frameTexAllocated = false;
     let reelTexAllocated = false;
+    let firstFrameReadyAt = 0;
     const frames = new Array(TOTAL_FRAMES).fill(null);
     const ready = new Array(TOTAL_FRAMES).fill(false);
     let hInvCache = new Array(TOTAL_FRAMES).fill(null);
     let cornersCache = new Array(TOTAL_FRAMES).fill(null);
-    // Exact normalized center & size of f_0001's inner LCD rect (updated from corners.json[0])
-    const lcd0 = { cx: 0.5335, cy: 0.518, w: 0.575, h: 0.73 };
+    // Synchronously seeded from FRAME0_CORNERS so mount layout has zero corners.json jump
+    cornersCache[0] = FRAME0_CORNERS;
+    hInvCache[0] = computeInvHomographyMat3(FRAME0_CORNERS);
+    const lcd0 = {
+      cx: (Math.max(FRAME0_CORNERS[0][0], FRAME0_CORNERS[3][0]) + Math.min(FRAME0_CORNERS[1][0], FRAME0_CORNERS[2][0])) * 0.5,
+      cy: (Math.max(FRAME0_CORNERS[0][1], FRAME0_CORNERS[1][1]) + Math.min(FRAME0_CORNERS[3][1], FRAME0_CORNERS[2][1])) * 0.5,
+      w: Math.min(FRAME0_CORNERS[1][0], FRAME0_CORNERS[2][0]) - Math.max(FRAME0_CORNERS[0][0], FRAME0_CORNERS[3][0]),
+      h: Math.min(FRAME0_CORNERS[3][1], FRAME0_CORNERS[2][1]) - Math.max(FRAME0_CORNERS[0][1], FRAME0_CORNERS[1][1]),
+    };
     let staticLayoutKey = '';
 
     fetch('/fx30-frames/corners.json')
@@ -182,18 +200,6 @@ export default function CameraScrollHero({ onNavigate }) {
             cornersCache[i] = corners[i];
             hInvCache[i] = computeInvHomographyMat3(corners[i]);
           }
-        }
-        if (corners[0]) {
-          const c0 = corners[0];
-          const minX = Math.max(c0[0][0], c0[3][0]);
-          const maxX = Math.min(c0[1][0], c0[2][0]);
-          const minY = Math.max(c0[0][1], c0[1][1]);
-          const maxY = Math.min(c0[3][1], c0[2][1]);
-          lcd0.cx = (minX + maxX) * 0.5;
-          lcd0.cy = (minY + maxY) * 0.5;
-          lcd0.w = Math.max(0.2, maxX - minX);
-          lcd0.h = Math.max(0.2, maxY - minY);
-          staticLayoutKey = '';
         }
       })
       .catch(() => {});
@@ -233,6 +239,7 @@ export default function CameraScrollHero({ onNavigate }) {
         if (cancelled) return;
         frames[i] = img;
         ready[i] = true;
+        if (!firstFrameReadyAt) firstFrameReadyAt = performance.now();
       };
       img.onload = () => {
         if (i === 0) {
@@ -384,12 +391,26 @@ export default function CameraScrollHero({ onNavigate }) {
         state.uploadedFrameIdx = activeIdx;
       }
 
-      const hInv = hasFrame ? hInvCache[activeIdx] : identityMat3;
-      const hasLcd = !hasFrame || hInv !== null;
+      const frameMix = hasFrame
+        ? firstFrameReadyAt
+          ? smoothstep(0, 1, (now - firstFrameReadyAt) / 260)
+          : 1
+        : 0;
+
+      const cw = state.cw;
+      const ch = state.ch;
+      const aspect = cw / Math.max(1, ch);
+      const isPortraitCam = aspect < 0.85;
+
+      const hInv = (hasFrame ? hInvCache[activeIdx] : hInvCache[0]) || identityMat3;
+      const hasLcd = !hasFrame || hInvCache[activeIdx] !== null;
 
       if (hasLcd && p < 0.96) {
+        if (reel.setOrientation(isPortraitCam)) {
+          reelTexAllocated = false;
+        }
         const hudAlpha = clamp01((p - 0.16) / 0.18) * (1 - clamp01((p - 0.72) / 0.16));
-        const canvasTitleAlpha = smoothstep(0.22, 0.25, p);
+        const canvasTitleAlpha = smoothstep(isPortraitCam ? 0.14 : 0.22, isPortraitCam ? 0.22 : 0.25, p);
         reel.setHudOpacity(hudAlpha);
         reel.setTitleOpacity(canvasTitleAlpha);
         reel.update(now);
@@ -403,77 +424,74 @@ export default function CameraScrollHero({ onNavigate }) {
         }
       }
 
-      const cw = state.cw;
-      const ch = state.ch;
-      const iw = 1920;
-      const ih = 1080;
+      // Dynamically flip FX30 source dimensions between landscape (1920x1080) & vertical portrait rig (1080x1920)
+      const iwVirt = isPortraitCam ? 1080 : 1920;
+      const ihVirt = isPortraitCam ? 1920 : 1080;
+      const anchorVirtX0 = isPortraitCam ? 1 - lcd0.cy : lcd0.cx;
+      const anchorVirtY0 = isPortraitCam ? lcd0.cx : lcd0.cy;
+      const lcdVirtW = isPortraitCam ? lcd0.h : lcd0.w;
+      const lcdVirtH = isPortraitCam ? lcd0.w : lcd0.h;
 
-      // Exact start zoom locked to f_0001's inner LCD rect (zero bezel at p=0)
+      // Exact start zoom locked to f_0001's inner LCD rect (same whether pre-load fallback or decoded)
       const zoomStartScale = Math.max(
-        cw / (lcd0.w * iw * 0.95),
-        ch / (lcd0.h * ih * 0.94)
+        cw / (lcdVirtW * iwVirt * 0.95),
+        ch / (lcdVirtH * ihVirt * 0.94)
       );
 
-      // Controlled end zoom: desktop unchanged; portrait/narrow screens boost scale so the FX30 body isn't tiny
-      const aspect = cw / Math.max(1, ch);
+      // Controlled end zoom: PC landscape unchanged; portrait phone fills tall screen vertically as screen closes down
       const closeEase = easeInOutCubic(clamp01((p - 0.66) / 0.34));
-      const portraitBoost = lerp(1.0, 1.48, clamp01((1.15 - aspect) / 0.65));
-      const endScale = Math.min(cw / iw, ch / ih) * portraitBoost * lerp(0.60, 0.54, closeEase);
-      const flipCenterShift = closeEase * -0.04 * clamp01((aspect - 0.35) / 0.8);
-      const coverScale = Math.max(cw / iw, ch / ih);
+      const endScale = isPortraitCam
+        ? Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.90, 0.82, closeEase)
+        : Math.min(cw / iwVirt, ch / ihVirt) * lerp(0.60, 0.54, closeEase);
+      const flipCenterShiftX = isPortraitCam ? 0 : closeEase * -0.04;
+      const flipCenterShiftY = isPortraitCam ? closeEase * -0.035 : 0;
+      const coverScale = Math.max(cw / iwVirt, ch / ihVirt);
 
       // Single C-infinity monotonic log-scale curve passing smoothly through coverScale at p=0.48
-      // Eliminates the mid-scroll velocity jump while keeping the grip uncapped and final size identical
       const u = clamp01(p / 0.96);
       const logRatio = Math.log(coverScale / zoomStartScale) / Math.log(endScale / zoomStartScale);
       const k = Math.max(0.28, Math.min(0.62, Number.isFinite(logRatio) ? logRatio : 0.4));
       const fScale = u * u * (3 - 2 * u) + (k - 0.5) * 16 * u * u * (1 - u) * (1 - u);
       const curScale = expLerp(zoomStartScale, endScale, fScale);
 
-      const anchorX = lerp(lcd0.cx, 0.5, smoothstep(0, 0.5, p));
-      const anchorY = lerp(lcd0.cy, 0.5, smoothstep(0, 0.5, p));
-      const dw = iw * curScale;
-      const dh = ih * curScale;
-      const offX = 0.5 - (anchorX * dw) / cw + flipCenterShift;
-      const offY = 0.5 - (anchorY * dh) / ch;
+      const anchorX = lerp(anchorVirtX0, 0.5, smoothstep(0, 0.5, p));
+      const anchorY = lerp(anchorVirtY0, 0.5, smoothstep(0, 0.5, p));
+      const dw = iwVirt * curScale;
+      const dh = ihVirt * curScale;
+      const offX = 0.5 - (anchorX * dw) / cw + flipCenterShiftX;
+      const offY = 0.5 - (anchorY * dh) / ch + flipCenterShiftY;
 
       gl.uniform1i(uFrameTexLoc, 0);
       gl.uniform1i(uReelTexLoc, 1);
-      if (hasFrame) {
-        gl.uniform2f(uImgOffsetLoc, offX, offY);
-        gl.uniform2f(uImgSizeLoc, dw / cw, dh / ch);
-      } else {
-        const cover = Math.max(cw / iw, ch / ih);
-        gl.uniform2f(uImgOffsetLoc, ((cw - iw * cover) * 0.5) / cw, ((ch - ih * cover) * 0.5) / ch);
-        gl.uniform2f(uImgSizeLoc, (iw * cover) / cw, (ih * cover) / ch);
-      }
-      gl.uniformMatrix3fv(uHInvLoc, false, hInv || identityMat3);
-      gl.uniform1f(uHasFrameLoc, hasFrame ? 1.0 : 0.0);
+      gl.uniform2f(uImgOffsetLoc, offX, offY);
+      gl.uniform2f(uImgSizeLoc, dw / cw, dh / ch);
+      gl.uniformMatrix3fv(uHInvLoc, false, hInv);
+      gl.uniform1f(uFrameMixLoc, frameMix);
       gl.uniform1f(uHasLcdLoc, hasLcd ? 1.0 : 0.0);
+      gl.uniform1f(uPortraitLoc, isPortraitCam ? 1.0 : 0.0);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-      // Sync crisp native DOM lockup at rest + responsive narrow-phone smooth transition vs desktop/tablet 3D planar sticker
+      // Sync crisp native DOM lockup at rest + responsive portrait transition vs desktop/tablet 3D planar sticker
       const dpr = state.dpr || 1;
       const vwCss = cw / dpr;
       const vhCss = ch / dpr;
-      const isNarrowPortrait = vwCss < 640 && vwCss < vhCss;
       const isShortLandscape = vhCss < 500;
-      const lcdScreenH = (dh * lcd0.h) / dpr;
-      const lcdCenterX = (offX * cw + lcd0.cx * dw) / dpr;
-      const lcdCenterY = (offY * ch + lcd0.cy * dh) / dpr;
+      const lcdScreenH = (dh * lcdVirtH) / dpr;
+      const lcdCenterX = (offX * cw + anchorVirtX0 * dw) / dpr;
+      const lcdCenterY = (offY * ch + anchorVirtY0 * dh) / dpr;
       const isResting = p <= 0.003;
 
       if (heroStaticRef.current && heroStaticBtnRef.current) {
-        const showStatic = isResting || isNarrowPortrait;
-        const staticAlpha = isNarrowPortrait ? clamp01(1 - p / 0.18) : (isResting ? 1 : 0);
+        const showStatic = isResting || isPortraitCam;
+        const staticAlpha = isPortraitCam ? clamp01(1 - p / 0.16) : (isResting ? 1 : 0);
         if (showStatic && staticAlpha > 0.01) {
-          const layoutKey = `${Math.round(vwCss)}x${Math.round(vhCss)}:${isNarrowPortrait ? 1 : 0}`;
+          const layoutKey = `${Math.round(vwCss)}x${Math.round(vhCss)}:${isPortraitCam ? 1 : 0}`;
           if (staticLayoutKey !== layoutKey && (isResting || !staticLayoutKey)) {
             staticLayoutKey = layoutKey;
             const baseS = lcdScreenH / 750;
-            const s = isNarrowPortrait
-              ? Math.min(baseS, Math.max(0.58, vwCss / 520), vhCss / 740)
+            const s = isPortraitCam
+              ? Math.min(Math.max(0.62, vwCss / 520), vhCss / 740, 1.08)
               : isShortLandscape
                 ? Math.min(baseS, Math.max(0.52, vhCss / 560))
                 : baseS;
@@ -481,13 +499,13 @@ export default function CameraScrollHero({ onNavigate }) {
             const topPx = Math.round(
               isShortLandscape
                 ? Math.min(rawTopPx, vhCss * 0.21)
-                : isNarrowPortrait
-                  ? Math.max(vhCss * 0.25, Math.min(rawTopPx, vhCss * 0.31))
+                : isPortraitCam
+                  ? Math.max(vhCss * 0.24, Math.min(rawTopPx, vhCss * 0.30))
                   : rawTopPx
             );
             const leftOffset = Math.round(lcdCenterX - vwCss * 0.5);
             heroStaticBtnRef.current.style.marginTop = `${topPx}px`;
-            heroStaticBtnRef.current.style.marginLeft = isNarrowPortrait ? '0px' : `${leftOffset * 2}px`;
+            heroStaticBtnRef.current.style.marginLeft = isPortraitCam ? '0px' : `${leftOffset * 2}px`;
             if (heroStaticImgRef.current) {
               heroStaticImgRef.current.style.height = `${Math.round(108.75 * s)}px`;
             }
@@ -497,21 +515,21 @@ export default function CameraScrollHero({ onNavigate }) {
             }
             if (heroStaticTagRef.current) {
               heroStaticTagRef.current.style.marginTop = `${Math.round(20 * s)}px`;
-              heroStaticTagRef.current.style.fontSize = isNarrowPortrait
+              heroStaticTagRef.current.style.fontSize = isPortraitCam
                 ? `${Math.max(10.5, 11 * s).toFixed(2)}px`
                 : `${(11 * s).toFixed(2)}px`;
               heroStaticTagRef.current.style.columnGap = `${(12 * s).toFixed(2)}px`;
             }
             if (heroStaticSerifRef.current) {
-              heroStaticSerifRef.current.style.fontSize = isNarrowPortrait
+              heroStaticSerifRef.current.style.fontSize = isPortraitCam
                 ? `${Math.max(15, 16 * s).toFixed(2)}px`
                 : `${(16 * s).toFixed(2)}px`;
             }
           }
           heroStaticRef.current.style.visibility = 'visible';
           heroStaticRef.current.style.opacity = String(staticAlpha);
-          heroStaticBtnRef.current.style.transform = isNarrowPortrait
-            ? `scale(${lerp(1, 0.84, clamp01(p / 0.18))})`
+          heroStaticBtnRef.current.style.transform = isPortraitCam
+            ? `scale(${lerp(1, 0.85, clamp01(p / 0.16))})`
             : 'none';
         } else {
           heroStaticRef.current.style.visibility = 'hidden';
@@ -521,7 +539,7 @@ export default function CameraScrollHero({ onNavigate }) {
 
       if (heroTrackedRef.current) {
         const trackAlpha =
-          isResting || isNarrowPortrait ? 0 : 1 - smoothstep(0.22, 0.25, p);
+          isResting || isPortraitCam ? 0 : 1 - smoothstep(0.22, 0.25, p);
         heroTrackedRef.current.style.opacity = String(trackAlpha);
         heroTrackedRef.current.style.visibility = trackAlpha > 0.02 ? 'visible' : 'hidden';
 
@@ -564,7 +582,8 @@ export default function CameraScrollHero({ onNavigate }) {
       }
     };
 
-    rafId = requestAnimationFrame(tick);
+    // Draw frame 0 synchronously before first paint to eliminate initial DOM/WebGL layout snap
+    tick(performance.now());
 
     return () => {
       cancelled = true;
