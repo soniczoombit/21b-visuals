@@ -9,6 +9,11 @@ import { computeInvHomographyMat3, computeMatrix3d } from '../utils/homography';
 gsap.registerPlugin(ScrollTrigger);
 
 const TOTAL_FRAMES = 102;
+const ATLAS_COLS = 6;
+const ATLAS_ROWS = 6;
+const FRAMES_PER_ATLAS = ATLAS_COLS * ATLAS_ROWS; // 36 tiles/atlas
+const ATLAS_FRAMES = FRAMES_PER_ATLAS * 2; // 72 evenly-spaced keyframes across 0..101 (2 atlases = 0 texture swaps)
+const POSE_STOPS = [0.0, 0.36, 0.88];
 const FRAME0_CORNERS = [
   [0.24492, 0.1538],
   [0.82219, 0.15218],
@@ -42,12 +47,35 @@ precision highp float;
 varying vec2 vScreenUv;
 uniform sampler2D uFrameTex;
 uniform sampler2D uReelTex;
+uniform sampler2D uAtlas0;
+uniform sampler2D uAtlas1;
 uniform vec2 uImgOffset;
 uniform vec2 uImgSize;
 uniform mat3 uHInv;
 uniform float uFrameMix;
 uniform float uHasLcd;
 uniform float uPortrait;
+uniform float uAtlasSlot;
+uniform vec2 uTileTexelInv;
+
+vec4 sampleCameraFrame(vec2 uv) {
+  if (uAtlasSlot < -0.5) {
+    return texture2D(uFrameTex, uv);
+  }
+  vec2 inset = uTileTexelInv * 0.65;
+  vec2 localUv = clamp(uv, inset, vec2(1.0) - inset);
+  if (uAtlasSlot < 35.5) {
+    float col = mod(uAtlasSlot, 6.0);
+    float row = floor(uAtlasSlot / 6.0);
+    vec2 aUv = vec2((col + localUv.x) / 6.0, (row + localUv.y) / 6.0);
+    return texture2D(uAtlas0, aUv);
+  }
+  float idx = uAtlasSlot - 36.0;
+  float col = mod(idx, 6.0);
+  float row = floor(idx / 6.0);
+  vec2 aUv = vec2((col + localUv.x) / 6.0, (row + localUv.y) / 6.0);
+  return texture2D(uAtlas1, aUv);
+}
 
 void main() {
   vec3 bg = vec3(1.0 / 255.0);
@@ -76,7 +104,7 @@ void main() {
     return;
   }
 
-  vec4 cam = texture2D(uFrameTex, imgUv);
+  vec4 cam = sampleCameraFrame(imgUv);
   vec3 frameCol;
   if (uHasLcd > 0.5 && cam.a < 0.996) {
     // Eliminate any residual green-screen chroma spill along the anti-aliased LCD bezel edge
@@ -146,12 +174,16 @@ export default function CameraScrollHero({ onNavigate }) {
 
     const uFrameTexLoc = gl.getUniformLocation(prog, 'uFrameTex');
     const uReelTexLoc = gl.getUniformLocation(prog, 'uReelTex');
+    const uAtlas0Loc = gl.getUniformLocation(prog, 'uAtlas0');
+    const uAtlas1Loc = gl.getUniformLocation(prog, 'uAtlas1');
     const uImgOffsetLoc = gl.getUniformLocation(prog, 'uImgOffset');
     const uImgSizeLoc = gl.getUniformLocation(prog, 'uImgSize');
     const uHInvLoc = gl.getUniformLocation(prog, 'uHInv');
     const uFrameMixLoc = gl.getUniformLocation(prog, 'uFrameMix');
     const uHasLcdLoc = gl.getUniformLocation(prog, 'uHasLcd');
     const uPortraitLoc = gl.getUniformLocation(prog, 'uPortrait');
+    const uAtlasSlotLoc = gl.getUniformLocation(prog, 'uAtlasSlot');
+    const uTileTexelInvLoc = gl.getUniformLocation(prog, 'uTileTexelInv');
 
     const createTex = () => {
       const tex = gl.createTexture();
@@ -165,6 +197,8 @@ export default function CameraScrollHero({ onNavigate }) {
 
     const frameTex = createTex();
     const reelTex = createTex();
+    const atlasTex0 = createTex();
+    const atlasTex1 = createTex();
 
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
@@ -173,14 +207,20 @@ export default function CameraScrollHero({ onNavigate }) {
     const reel = new CinemaReelEngine(1400, 1000);
 
     let cancelled = false;
+    let frame0Uploaded = false;
     let reelTexAllocated = false;
+    let atlas0Allocated = false;
+    let atlas1Allocated = false;
+    let atlas0Dirty = false;
+    let atlas1Dirty = false;
+    let completedAtlasSlots = 0;
     let firstFrameReadyAt = 0;
     let lastReelUploadMs = 0;
     let lastScrollActivityMs = 0;
-    const frameSources = new Array(TOTAL_FRAMES).fill(null);
-    const frameTextures = new Array(TOTAL_FRAMES).fill(null);
-    const ready = new Array(TOTAL_FRAMES).fill(false);
-    const uploadQueue = [];
+    const slotOrigIdx = Array.from({ length: ATLAS_FRAMES }, (_, k) =>
+      Math.round((k / (ATLAS_FRAMES - 1)) * (TOTAL_FRAMES - 1))
+    );
+    const slotReady = new Array(ATLAS_FRAMES).fill(false);
     let hInvCache = new Array(TOTAL_FRAMES).fill(null);
     let cornersCache = new Array(TOTAL_FRAMES).fill(null);
     // Synchronously seeded from FRAME0_CORNERS so mount layout has zero corners.json jump
@@ -212,6 +252,7 @@ export default function CameraScrollHero({ onNavigate }) {
       targetProgress: 0,
       smoothProgress: 0,
       runwayPx: 800,
+      sectionHeight: 1600,
       sectionTop: 0,
       cw: 1280,
       ch: 800,
@@ -232,7 +273,8 @@ export default function CameraScrollHero({ onNavigate }) {
       state.ch = ch;
       state.dpr = dpr;
       state.sectionTop = section.offsetTop || 0;
-      state.runwayPx = Math.max(1, (section.clientHeight || vh * 2) - (stage.clientHeight || vh));
+      state.sectionHeight = section.clientHeight || vh * 2;
+      state.runwayPx = Math.max(1, state.sectionHeight - (stage.clientHeight || vh));
       staticLayoutKey = '';
       gl.viewport(0, 0, cw, ch);
     };
@@ -243,104 +285,310 @@ export default function CameraScrollHero({ onNavigate }) {
       (typeof window.matchMedia === 'function' &&
         window.matchMedia('(pointer: coarse)').matches);
 
-    const uploadSingleGpuFrame = (idx) => {
-      if (frameTextures[idx]) return true;
-      const src = frameSources[idx];
-      if (!src) return false;
-      const valid =
-        typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement
-          ? src.complete && src.naturalWidth > 0
-          : src.width > 0;
-      if (!valid) return false;
+    const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+    const tileW = !isConstrainedMobile && maxTexSize >= 8192 ? 960 : 640;
+    const tileH = !isConstrainedMobile && maxTexSize >= 8192 ? 540 : 360;
 
-      const tex = createTex();
-      gl.activeTexture(gl.TEXTURE0);
+    // 2 permanent packed GPU Sprite Atlases (~66MB total VRAM on phone, 0 mid-scroll texture eviction)
+    const makeAtlasCanvas = () => {
+      const c = document.createElement('canvas');
+      c.width = tileW * ATLAS_COLS;
+      c.height = tileH * ATLAS_ROWS;
+      const ctx = c.getContext('2d', { alpha: true });
+      ctx.clearRect(0, 0, c.width, c.height);
+      return { c, ctx };
+    };
+    const atlas0 = makeAtlasCanvas();
+    const atlas1 = makeAtlasCanvas();
+
+    // Seed empty atlas textures once so WebGL never samples unbound texture units
+    const initBlankAtlas = (tex, unit, c) => {
+      gl.activeTexture(unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
-      frameTextures[idx] = tex;
-      if (typeof src.close === 'function') {
-        src.close();
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+    };
+    initBlankAtlas(atlasTex0, gl.TEXTURE2, atlas0.c);
+    atlas0Allocated = true;
+    initBlankAtlas(atlasTex1, gl.TEXTURE3, atlas1.c);
+    atlas1Allocated = true;
+
+    const flushAtlasesToGpu = () => {
+      if (cancelled) return;
+      if (atlas0Dirty && atlas0.c.width > 1) {
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, atlasTex0);
+        if (!atlas0Allocated) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas0.c);
+          atlas0Allocated = true;
+        } else {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas0.c);
+        }
+        atlas0Dirty = false;
       }
-      frameSources[idx] = null;
-      return true;
+      if (atlas1Dirty && atlas1.c.width > 1) {
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, atlasTex1);
+        if (!atlas1Allocated) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas1.c);
+          atlas1Allocated = true;
+        } else {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, atlas1.c);
+        }
+        atlas1Dirty = false;
+      }
+      if (completedAtlasSlots >= ATLAS_FRAMES) {
+        // Free temporary 2D canvas RAM completely once all 72 frames live on the 2 GPU atlases
+        atlas0.c.width = 1;
+        atlas0.c.height = 1;
+        atlas1.c.width = 1;
+        atlas1.c.height = 1;
+      }
     };
 
-    const loadSingleFrame = (i) => {
+    const paintSlotToAtlas = (slotIdx, texSource) => {
+      if (cancelled || slotReady[slotIdx]) return;
+      const inFirst = slotIdx < FRAMES_PER_ATLAS;
+      const target = inFirst ? atlas0 : atlas1;
+      if (target.c.width <= 1) return;
+      const localIdx = inFirst ? slotIdx : slotIdx - FRAMES_PER_ATLAS;
+      const col = localIdx % ATLAS_COLS;
+      const row = Math.floor(localIdx / ATLAS_COLS);
+      target.ctx.clearRect(col * tileW, row * tileH, tileW, tileH);
+      target.ctx.drawImage(texSource, col * tileW, row * tileH, tileW, tileH);
+      slotReady[slotIdx] = true;
+      completedAtlasSlots++;
+      if (inFirst) atlas0Dirty = true;
+      else atlas1Dirty = true;
+    };
+
+    const loadAtlasSlot = (slotIdx) => {
+      const origIdx = slotOrigIdx[slotIdx];
       const img = new Image();
-      img.decoding = i === 0 ? 'sync' : 'async';
-      img.src = frameUrl(i);
-      const finalizeFrame = (texSource) => {
+      img.decoding = slotIdx === 0 ? 'sync' : 'async';
+      img.src = frameUrl(origIdx);
+
+      const acceptSource = (src, closeAfter) => {
         if (cancelled) {
-          if (texSource && typeof texSource.close === 'function') texSource.close();
+          if (closeAfter && typeof src.close === 'function') src.close();
           return;
         }
-        frameSources[i] = texSource;
-        ready[i] = true;
-        uploadQueue.push(i);
-        if (!firstFrameReadyAt) {
+        if (slotIdx === 0 && !frame0Uploaded) {
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, frameTex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+          frame0Uploaded = true;
           firstFrameReadyAt = performance.now();
-          uploadSingleGpuFrame(i);
+        }
+        paintSlotToAtlas(slotIdx, src);
+        if (closeAfter && typeof src.close === 'function') {
+          src.close();
         }
         ensureLoop();
       };
+
       img.onload = () => {
         if (typeof window.createImageBitmap === 'function') {
-          // 832x468 keeps ALL 102 sequential frames crisp (>1.7x retina on phone) & ultra-light in GPU VRAM
-          const opts = isConstrainedMobile
-            ? { resizeWidth: 832, resizeHeight: 468, resizeQuality: 'high' }
-            : undefined;
+          const opts =
+            slotIdx === 0
+              ? isConstrainedMobile
+                ? { resizeWidth: 1280, resizeHeight: 720, resizeQuality: 'high' }
+                : undefined
+              : { resizeWidth: tileW, resizeHeight: tileH, resizeQuality: 'high' };
           window
             .createImageBitmap(img, opts)
-            .then(finalizeFrame)
-            .catch(() =>
-              window
-                .createImageBitmap(img)
-                .then(finalizeFrame)
-                .catch(() => finalizeFrame(img))
-            );
-        } else if (i === 0) {
-          finalizeFrame(img);
+            .then((bmp) => acceptSource(bmp, true))
+            .catch(() => acceptSource(img, false));
         } else if (typeof img.decode === 'function') {
-          img.decode().then(() => finalizeFrame(img)).catch(() => finalizeFrame(img));
+          img.decode().then(() => acceptSource(img, false)).catch(() => acceptSource(img, false));
         } else {
-          finalizeFrame(img);
+          acceptSource(img, false);
         }
       };
     };
 
-    // Prioritize frame 0 + coarse keyframes immediately, then stream all remaining sequential frames rapidly
-    loadSingleFrame(0);
-    const coarseOrder = [];
-    const fineOrder = [];
-    const seen = new Set([0]);
+    // Priority stream: frame 0 -> 18 sparse keyframes -> remaining frames into 2 packed atlases
+    loadAtlasSlot(0);
+    const coarseSlots = [];
+    const fineSlots = [];
+    const seenSlots = new Set([0]);
     for (let step = 8; step >= 1; step = Math.floor(step / 2)) {
-      for (let i = step; i < TOTAL_FRAMES; i += step) {
-        if (!seen.has(i)) {
-          seen.add(i);
-          if (step >= 2) coarseOrder.push(i);
-          else fineOrder.push(i);
+      for (let k = step; k < ATLAS_FRAMES; k += step) {
+        if (!seenSlots.has(k)) {
+          seenSlots.add(k);
+          if (step >= 4) coarseSlots.push(k);
+          else fineSlots.push(k);
         }
       }
       if (step === 1) break;
     }
-    coarseOrder.forEach(loadSingleFrame);
+    coarseSlots.forEach(loadAtlasSlot);
     let fineTimerId = 0;
     const loadFineBatch = (start = 0) => {
-      if (cancelled || start >= fineOrder.length) return;
-      const end = Math.min(start + 16, fineOrder.length);
-      for (let i = start; i < end; i++) loadSingleFrame(fineOrder[i]);
-      if (end < fineOrder.length) {
-        fineTimerId = window.setTimeout(() => loadFineBatch(end), 18);
+      if (cancelled || start >= fineSlots.length) return;
+      const end = Math.min(start + 12, fineSlots.length);
+      for (let i = start; i < end; i++) loadAtlasSlot(fineSlots[i]);
+      if (end < fineSlots.length) {
+        fineTimerId = window.setTimeout(() => loadFineBatch(end), 24);
       }
     };
-    fineTimerId = window.setTimeout(() => loadFineBatch(0), 24);
+    fineTimerId = window.setTimeout(() => loadFineBatch(0), 40);
+
+    // Predefined Choreographed Scroll Poses + Responsive Smooth Eased Glide (zero awkward mid-frame stops)
+    let poseTimerId = 0;
+    let glideRafId = 0;
+    let isAutoGliding = false;
+    let touchActive = false;
+    let gestureStartP = 0;
+    let lastTouchEndMs = 0;
+    let suppressSettleUntil = 0;
+
+    const cancelPoseGlide = () => {
+      clearTimeout(poseTimerId);
+      if (glideRafId) {
+        cancelAnimationFrame(glideRafId);
+        glideRafId = 0;
+      }
+      isAutoGliding = false;
+    };
+
+    const glideToScrollY = (targetY, durationMs = 560) => {
+      cancelPoseGlide();
+      const clampedY = Math.max(0, targetY);
+      const startY = window.scrollY;
+      const dist = clampedY - startY;
+      if (Math.abs(dist) < 4) return;
+
+      // Desktop uses Lenis inertial engine directly; mobile touch uses crisp frame-synced cubic ease-out
+      if (!isConstrainedMobile && window.__lenis) {
+        isAutoGliding = true;
+        window.__lenis.scrollTo(clampedY, {
+          duration: durationMs / 1000,
+          onComplete: () => {
+            isAutoGliding = false;
+          },
+        });
+        return;
+      }
+
+      isAutoGliding = true;
+      const t0 = performance.now();
+      const stepGlide = (now) => {
+        if (cancelled || touchActive) {
+          isAutoGliding = false;
+          glideRafId = 0;
+          return;
+        }
+        const elapsed = Math.min(1, (now - t0) / durationMs);
+        const eased = 1 - Math.pow(1 - elapsed, 3);
+        window.scrollTo(0, startY + dist * eased);
+        ensureLoop();
+        if (elapsed < 1) {
+          glideRafId = requestAnimationFrame(stepGlide);
+        } else {
+          isAutoGliding = false;
+          glideRafId = 0;
+        }
+      };
+      glideRafId = requestAnimationFrame(stepGlide);
+    };
+
+    const schedulePoseSettle = (delayMs = 170) => {
+      clearTimeout(poseTimerId);
+      if (touchActive || isAutoGliding || performance.now() < suppressSettleUntil) return;
+      poseTimerId = window.setTimeout(() => {
+        if (cancelled || touchActive || isAutoGliding || performance.now() < suppressSettleUntil) return;
+        const curP = (window.scrollY - state.sectionTop) / state.runwayPx;
+        if (curP <= 0.015 || curP >= 0.94) return;
+
+        const deltaFromStart = curP - gestureStartP;
+        let targetPose = null;
+        if (deltaFromStart > 0.03) {
+          targetPose = POSE_STOPS.find((s) => s > gestureStartP + 0.04);
+          if (targetPose === undefined) {
+            glideToScrollY(state.sectionTop + state.runwayPx + 2, 520);
+            gestureStartP = 1;
+            return;
+          }
+        } else if (deltaFromStart < -0.03) {
+          for (let i = POSE_STOPS.length - 1; i >= 0; i--) {
+            if (POSE_STOPS[i] < gestureStartP - 0.04) {
+              targetPose = POSE_STOPS[i];
+              break;
+            }
+          }
+          if (targetPose === null) targetPose = 0;
+        } else {
+          // Small nudge snaps back cleanly to closest pose
+          targetPose = POSE_STOPS.reduce((best, s) =>
+            Math.abs(s - curP) < Math.abs(best - curP) ? s : best
+          , POSE_STOPS[0]);
+        }
+
+        if (targetPose !== null && Math.abs(targetPose - curP) >= 0.014) {
+          glideToScrollY(state.sectionTop + targetPose * state.runwayPx, isConstrainedMobile ? 540 : 620);
+          gestureStartP = targetPose;
+        }
+      }, delayMs);
+    };
+
+    const onTouchStart = (e) => {
+      if (e.target?.closest?.('button, a')) {
+        suppressSettleUntil = performance.now() + 1400;
+        cancelPoseGlide();
+        return;
+      }
+      touchActive = true;
+      cancelPoseGlide();
+      gestureStartP = clamp01((window.scrollY - state.sectionTop) / state.runwayPx);
+    };
+
+    const onTouchEnd = (e) => {
+      if (e.target?.closest?.('button, a') || performance.now() < suppressSettleUntil) {
+        touchActive = false;
+        return;
+      }
+      touchActive = false;
+      lastTouchEndMs = performance.now();
+      schedulePoseSettle(150);
+    };
+
+    const onWheelHero = () => {
+      if (performance.now() < suppressSettleUntil) return;
+      if (isAutoGliding) cancelPoseGlide();
+      const nowMs = performance.now();
+      if (nowMs - lastScrollActivityMs > 260) {
+        gestureStartP = clamp01((window.scrollY - state.sectionTop) / state.runwayPx);
+      }
+      schedulePoseSettle(230);
+    };
+
+    const onContextLost = (e) => {
+      e.preventDefault();
+    };
+    const onContextRestored = () => {
+      atlas0Allocated = false;
+      atlas1Allocated = false;
+      reelTexAllocated = false;
+      frame0Uploaded = false;
+      loadAtlasSlot(0);
+      atlas0Dirty = true;
+      atlas1Dirty = true;
+      flushAtlasesToGpu();
+      ensureLoop();
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', onContextRestored, false);
 
     const identityMat3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     let lastTime = performance.now();
     let rafId = 0;
 
     function ensureLoop() {
-      if (!cancelled && !rafId && (state.inView || uploadQueue.length > 0 || Math.abs(state.targetProgress - state.smoothProgress) > 0.0002)) {
+      if (
+        !cancelled &&
+        !rafId &&
+        (state.inView || atlas0Dirty || atlas1Dirty || Math.abs(state.targetProgress - state.smoothProgress) > 0.0002)
+      ) {
         lastTime = performance.now();
         rafId = requestAnimationFrame(tick);
       }
@@ -360,7 +608,12 @@ export default function CameraScrollHero({ onNavigate }) {
       });
     }, section);
 
-    const onScrollWake = () => ensureLoop();
+    const onScrollWake = () => {
+      ensureLoop();
+      if (!isAutoGliding && !touchActive && performance.now() - lastTouchEndMs < 1200) {
+        schedulePoseSettle(140);
+      }
+    };
     const handleResize = () => {
       resizeCanvas();
       ScrollTrigger.refresh();
@@ -375,6 +628,9 @@ export default function CameraScrollHero({ onNavigate }) {
         : null;
     if (ro) ro.observe(stage);
     window.addEventListener('scroll', onScrollWake, { passive: true });
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('wheel', onWheelHero, { passive: true });
     window.addEventListener('resize', resizeCanvas);
     window.addEventListener('orientationchange', handleResize);
 
@@ -399,7 +655,7 @@ export default function CameraScrollHero({ onNavigate }) {
 
       // Sync target progress directly with scrollY inside rAF for silky 120Hz mobile touch responsiveness
       const liveScrollP = clamp01((window.scrollY - state.sectionTop) / state.runwayPx);
-      if (Math.abs(liveScrollP - state.targetProgress) > 0.0005) {
+      if (Math.abs(liveScrollP - state.targetProgress) > 0.0004) {
         state.targetProgress = liveScrollP;
         lastScrollActivityMs = now;
       }
@@ -412,62 +668,54 @@ export default function CameraScrollHero({ onNavigate }) {
       const aspect = cw / Math.max(1, ch);
       const isPortraitCam = aspect < 0.85;
 
-      // Smooth inertial damping (responsive fluid touch glide on phone portrait)
-      const damp = 1 - Math.exp((isPortraitCam ? -12.5 : -14.5) * dt);
+      // Smooth inertial damping synced closely with choreographed scroll poses
+      const damp = 1 - Math.exp((isPortraitCam ? -14.0 : -15.5) * dt);
       state.smoothProgress += (state.targetProgress - state.smoothProgress) * damp;
       const isScrollingNow =
         Math.abs(state.targetProgress - state.smoothProgress) >= 0.001 ||
-        now - lastScrollActivityMs < 110;
+        now - lastScrollActivityMs < 95;
       const settled = Math.abs(state.targetProgress - state.smoothProgress) < 0.0002;
       if (settled) {
         state.smoothProgress = state.targetProgress;
       }
 
-      // Pause background texImage2D uploads during active touch scrolling so 120Hz frame pacing stays completely unblocked
-      if (!isScrollingNow && uploadQueue.length > 0) {
-        let uploadedNow = 0;
-        while (uploadQueue.length > 0 && uploadedNow < 4) {
-          const qIdx = uploadQueue.shift();
-          if (uploadSingleGpuFrame(qIdx)) uploadedNow++;
-        }
+      // Upload pending atlas batches cleanly outside active scroll ticks (0ms frame stall while swiping)
+      if ((atlas0Dirty || atlas1Dirty) && (!isScrollingNow || !atlas0Allocated || !atlas1Allocated || completedAtlasSlots >= ATLAS_FRAMES)) {
+        flushAtlasesToGpu();
       }
 
-      if (state.inView || !settled || uploadQueue.length > 0) {
+      if (state.inView || !settled || atlas0Dirty || atlas1Dirty) {
         rafId = requestAnimationFrame(tick);
       }
 
       const p = state.smoothProgress;
 
-      // Seamless gentle scroll sequence pull-back across the runway
+      // Seamless scroll sequence pull-back across the 72 packed atlas keyframes (zero skipped binds)
       const seqP = clamp01((p - 0.04) / 0.96);
-      const frameIdx = Math.min(
-        TOTAL_FRAMES - 1,
-        Math.max(0, Math.round(seqP * (TOTAL_FRAMES - 1)))
+      const targetSlot = Math.min(
+        ATLAS_FRAMES - 1,
+        Math.max(0, Math.round(seqP * (ATLAS_FRAMES - 1)))
       );
 
-      let activeIdx = -1;
-      if (ready[frameIdx]) {
-        activeIdx = frameIdx;
+      let activeSlot = -1;
+      if (slotReady[targetSlot]) {
+        activeSlot = targetSlot;
       } else {
-        for (let off = 1; off < TOTAL_FRAMES; off++) {
-          if (frameIdx - off >= 0 && ready[frameIdx - off]) {
-            activeIdx = frameIdx - off;
+        for (let off = 1; off < ATLAS_FRAMES; off++) {
+          if (targetSlot - off >= 0 && slotReady[targetSlot - off]) {
+            activeSlot = targetSlot - off;
             break;
           }
-          if (frameIdx + off < TOTAL_FRAMES && ready[frameIdx + off]) {
-            activeIdx = frameIdx + off;
+          if (targetSlot + off < ATLAS_FRAMES && slotReady[targetSlot + off]) {
+            activeSlot = targetSlot + off;
             break;
           }
         }
       }
 
-      const hasFrame =
-        activeIdx !== -1 &&
-        (!!frameTextures[activeIdx] || uploadSingleGpuFrame(activeIdx));
-      if (hasFrame) {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, frameTextures[activeIdx]);
-      }
+      const useFullRes0 = activeSlot === 0 && frame0Uploaded;
+      const hasFrame = useFullRes0 || activeSlot !== -1;
+      const activeIdx = activeSlot !== -1 ? slotOrigIdx[activeSlot] : 0;
 
       const frameMix = hasFrame
         ? firstFrameReadyAt
@@ -543,12 +791,16 @@ export default function CameraScrollHero({ onNavigate }) {
 
       gl.uniform1i(uFrameTexLoc, 0);
       gl.uniform1i(uReelTexLoc, 1);
+      gl.uniform1i(uAtlas0Loc, 2);
+      gl.uniform1i(uAtlas1Loc, 3);
       gl.uniform2f(uImgOffsetLoc, offX, offY);
       gl.uniform2f(uImgSizeLoc, dw / cw, dh / ch);
       gl.uniformMatrix3fv(uHInvLoc, false, hInv);
       gl.uniform1f(uFrameMixLoc, frameMix);
       gl.uniform1f(uHasLcdLoc, hasLcd ? 1.0 : 0.0);
       gl.uniform1f(uPortraitLoc, isPortraitCam ? 1.0 : 0.0);
+      gl.uniform1f(uAtlasSlotLoc, useFullRes0 ? -1.0 : activeSlot);
+      gl.uniform2f(uTileTexelInvLoc, 1 / tileW, 1 / tileH);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -691,20 +943,26 @@ export default function CameraScrollHero({ onNavigate }) {
 
     return () => {
       cancelled = true;
+      cancelPoseGlide();
       clearTimeout(fineTimerId);
       cancelAnimationFrame(rafId);
       if (io) io.disconnect();
       gsapCtx.revert();
       if (ro) ro.disconnect();
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('scroll', onScrollWake);
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('wheel', onWheelHero);
       window.removeEventListener('resize', resizeCanvas);
       window.removeEventListener('orientationchange', handleResize);
-      frameSources.forEach((f) => {
-        if (f && typeof f.close === 'function') f.close();
-      });
-      frameTextures.forEach((tex) => {
-        if (tex) gl.deleteTexture(tex);
-      });
+      atlas0.c.width = 1;
+      atlas0.c.height = 1;
+      atlas1.c.width = 1;
+      atlas1.c.height = 1;
+      gl.deleteTexture(atlasTex0);
+      gl.deleteTexture(atlasTex1);
       gl.deleteTexture(frameTex);
       gl.deleteTexture(reelTex);
       gl.deleteBuffer(buf);
